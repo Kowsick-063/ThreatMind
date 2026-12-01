@@ -73,19 +73,20 @@ def run_epoch(model, loader, criterion, device, optimizer=None):
     total_loss = 0.0
     total_rows = 0
 
-    for inputs, targets in loader:
-        inputs = inputs.to(device)
-        targets = targets.to(device)
-        if training:
-            optimizer.zero_grad()
-        predictions = model(inputs)
-        loss = criterion(predictions, targets)
-        if training:
-            loss.backward()
-            optimizer.step()
-        rows = len(inputs)
-        total_loss += loss.item() * rows
-        total_rows += rows
+    with torch.set_grad_enabled(training):
+        for inputs, targets in loader:
+            inputs = inputs.to(device)
+            targets = targets.to(device)
+            if training:
+                optimizer.zero_grad()
+            predictions = model(inputs)
+            loss = criterion(predictions, targets)
+            if training:
+                loss.backward()
+                optimizer.step()
+            rows = len(inputs)
+            total_loss += loss.item() * rows
+            total_rows += rows
 
     return total_loss / total_rows
 

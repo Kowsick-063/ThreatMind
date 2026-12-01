@@ -18,9 +18,76 @@ def get_graph_dataset() -> GraphDataset:
     return _dataset_cache
 
 
+def _get_graph_snapshot_from_db(timestamp: float | int | None) -> GraphSnapshotData | None:
+    """Best-effort lookup of a persisted live graph snapshot from PostgreSQL."""
+    try:
+        from datetime import datetime, timedelta, timezone
+
+        from backend.database import SessionLocal
+        from backend.models import NetworkState
+
+        db = SessionLocal()
+        try:
+            query = db.query(NetworkState)
+            if timestamp is not None:
+                target_dt = datetime.fromtimestamp(float(timestamp), tz=timezone.utc).replace(tzinfo=None)
+                rows = (
+                    query.filter(
+                        NetworkState.timestamp >= target_dt - timedelta(seconds=30),
+                        NetworkState.timestamp <= target_dt + timedelta(seconds=30),
+                    )
+                    .order_by(NetworkState.timestamp.desc(), NetworkState.id.desc())
+                    .limit(10)
+                    .all()
+                )
+                row = min(
+                    (r for r in rows if isinstance(r.state_features, dict) and "_graph_snapshot" in r.state_features),
+                    key=lambda r: abs(r.timestamp.replace(tzinfo=timezone.utc).timestamp() - float(timestamp)),
+                    default=None,
+                )
+            else:
+                rows = query.order_by(NetworkState.timestamp.desc(), NetworkState.id.desc()).limit(10).all()
+                row = next(
+                    (r for r in rows if isinstance(r.state_features, dict) and "_graph_snapshot" in r.state_features),
+                    None,
+                )
+        finally:
+            db.close()
+
+        if row is None:
+            return None
+
+        raw = row.state_features["_graph_snapshot"]
+        return GraphSnapshotData(
+            timestamp=float(raw["timestamp"]),
+            is_attack=int(raw.get("is_attack", 0)),
+            label=int(raw.get("label", 0)),
+            node_ids=list(raw.get("node_ids", [])),
+            node_features=np.asarray(raw.get("node_features", []), dtype=np.float32).reshape(-1, 17),
+            edge_index=np.asarray(raw.get("edge_index", []), dtype=np.int64).reshape(-1, 2),
+            edge_features=np.asarray(raw.get("edge_features", []), dtype=np.float32).reshape(-1, 11),
+            graph_features=np.asarray(raw.get("graph_features", []), dtype=np.float32).reshape(-1),
+        )
+    except Exception:
+        return None
+
+
 def get_graph_snapshot_by_timestamp(timestamp: float | int | None) -> GraphSnapshotData | None:
-    """Retrieve historical graph snapshot by timestamp (exact or closest within tolerance)."""
-    dataset = get_graph_dataset()
+    """Retrieve live or historical graph snapshot by timestamp (exact or closest within tolerance)."""
+    from preprocessing.ingestion.live_stream import live_stream_manager
+
+    live_snap = live_stream_manager.get_graph_snapshot(timestamp)
+    if live_snap is not None:
+        return live_snap
+
+    try:
+        dataset = get_graph_dataset()
+    except FileNotFoundError:
+        db_snap = _get_graph_snapshot_from_db(timestamp)
+        if db_snap is not None:
+            return db_snap
+        raise
+
     timestamps = dataset.arrays["snapshot__timestamps"]
 
     if timestamp is None:
@@ -30,7 +97,7 @@ def get_graph_snapshot_by_timestamp(timestamp: float | int | None) -> GraphSnaps
         diffs = np.abs(timestamps - target)
         idx = int(np.argmin(diffs))
         if diffs[idx] > 30.0:
-            return None
+            return _get_graph_snapshot_from_db(timestamp)
 
     raw_snap = dataset.snapshot(idx)
     node_start, node_end = dataset.arrays["snapshot__node_offsets"][idx:idx + 2]

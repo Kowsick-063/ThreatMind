@@ -118,15 +118,69 @@ def _state_to_array(state: dict[str, Any]) -> np.ndarray:
     )
 
 
+def _get_sequence_from_db(
+    requested_timestamp: float,
+    sequence_length: int,
+) -> np.ndarray | None:
+    """Query PostgreSQL network_states for a contiguous sequence ending at requested_timestamp."""
+    try:
+        from datetime import datetime, timezone
+
+        from backend.database import SessionLocal
+        from backend.models import NetworkState
+
+        target_dt = datetime.fromtimestamp(requested_timestamp, tz=timezone.utc).replace(tzinfo=None)
+        db = SessionLocal()
+        try:
+            rows = (
+                db.query(NetworkState)
+                .filter(NetworkState.timestamp <= target_dt)
+                .order_by(NetworkState.timestamp.desc(), NetworkState.id.desc())
+                .limit(sequence_length)
+                .all()
+            )
+        finally:
+            db.close()
+
+        if len(rows) < sequence_length:
+            return None
+
+        ordered = list(reversed(rows))
+        last_ts = ordered[-1].timestamp.replace(tzinfo=timezone.utc).timestamp()
+        if abs(last_ts - requested_timestamp) > 1.0:
+            return None
+
+        ts_arr = np.asarray(
+            [row.timestamp.replace(tzinfo=timezone.utc).timestamp() for row in ordered],
+            dtype=np.float64,
+        )
+        if not np.all(np.diff(ts_arr) == 5.0):
+            return None
+
+        values = np.asarray(
+            [
+                [float((row.state_features or {}).get(feature, 0.0)) for feature in FEATURES]
+                for row in ordered
+            ],
+            dtype=np.float32,
+        )
+        if not np.all(np.isfinite(values)):
+            return None
+        return values
+    except Exception:
+        return None
+
+
 def get_historical_sequence(
     current_timestamp: float | int | str | None,
     sequence_length: int = SEQUENCE_LENGTH,
 ) -> np.ndarray:
     """Return contiguous raw feature history ending at ``current_timestamp``.
 
-    The returned rows are ordered oldest-to-newest and contain only the LSTM's
-    26 feature columns. A missing timestamp or any non-five-second interval in
-    the requested history raises an explicit error instead of bridging a gap.
+    Checks the live ingestion buffer first, then the historical CSV dataset,
+    and finally PostgreSQL ``network_states`` for persisted live windows.
+    A missing timestamp or any non-five-second interval in the requested history
+    raises an explicit error instead of bridging a gap.
     """
     if current_timestamp is None:
         raise ValueError(
@@ -142,7 +196,21 @@ def get_historical_sequence(
             f"Invalid current_timestamp: {current_timestamp!r}."
         ) from error
 
+    # 1. Live ingestion buffer (O(1) lookup for real-time windows)
+    from preprocessing.ingestion.live_stream import live_stream_manager
+
+    live_seq = live_stream_manager.get_sequence(
+        requested_timestamp,
+        sequence_length=sequence_length,
+    )
+    if live_seq is not None:
+        return live_seq
+
+    # 2. Historical CSV dataset (CIC-IDS2017)
     if not _HISTORICAL_STATES_PATH.exists():
+        db_seq = _get_sequence_from_db(requested_timestamp, sequence_length)
+        if db_seq is not None:
+            return db_seq
         raise FileNotFoundError(
             f"Historical state dataset not found: {_HISTORICAL_STATES_PATH}."
         )
@@ -167,6 +235,9 @@ def get_historical_sequence(
 
     matching_indices = np.flatnonzero(timestamps == requested_timestamp)
     if len(matching_indices) == 0:
+        db_seq = _get_sequence_from_db(requested_timestamp, sequence_length)
+        if db_seq is not None:
+            return db_seq
         raise ValueError(
             f"No historical state exists at current_timestamp={requested_timestamp}."
         )

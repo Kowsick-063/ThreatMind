@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
 
+from backend.database import get_db
+from backend.models import Prediction
 from mitre.explanation import generate_attack_explanation
 from counterfactual.graph_simulator import get_graph_snapshot_by_timestamp, simulate_graph_counterfactual
 from counterfactual.graph_counterfactual import compute_attack_surface
@@ -104,7 +107,11 @@ def explain_attack(request: ExplainRequest) -> dict[str, Any]:
 
     # --- Real graph lookup ---
     if request.timestamp is not None:
-        snapshot = get_graph_snapshot_by_timestamp(request.timestamp)
+        try:
+            snapshot = get_graph_snapshot_by_timestamp(request.timestamp)
+        except FileNotFoundError:
+            snapshot = None
+
         if snapshot is not None:
             attack_surface = compute_attack_surface(snapshot)
             graph_features = {
@@ -120,9 +127,12 @@ def explain_attack(request: ExplainRequest) -> dict[str, Any]:
             }
             # Use NO_ACTION to get full graph impact baseline (zero removals = baseline summary)
             no_action = build_intervention("NO_ACTION")
-            graph_sim = simulate_graph_counterfactual(intervention=no_action, timestamp=request.timestamp)
-            if graph_sim.get("graph_available"):
-                graph_impact = graph_sim.get("graph_impact")
+            try:
+                graph_sim = simulate_graph_counterfactual(intervention=no_action, timestamp=request.timestamp)
+                if graph_sim.get("graph_available"):
+                    graph_impact = graph_sim.get("graph_impact")
+            except FileNotFoundError:
+                graph_impact = None
 
             if len(snapshot.edge_index) > 0:
                 graph_edges = snapshot.edge_index.tolist()
@@ -159,6 +169,27 @@ def list_techniques() -> dict[str, Any]:
     """Return the full MITRE ATT&CK technique registry used by ThreatMind."""
     from mitre.attack_techniques import list_techniques as _list
     return {"techniques": _list()}
+
+
+@router.get("/prediction/{prediction_id}")
+def get_prediction_explanation(
+    prediction_id: int,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Retrieve the persisted explanation for a specific Prediction ID."""
+    prediction = db.query(Prediction).filter(Prediction.id == prediction_id).first()
+    if prediction is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": f"Prediction '{prediction_id}' not found."},
+        )
+    return {
+        "prediction_id": prediction.id,
+        "prediction_time": prediction.prediction_time,
+        "predicted_class": prediction.predicted_class,
+        "probability": prediction.probability,
+        "explanation": prediction.explanation,
+    }
 
 
 __all__ = ["router"]
