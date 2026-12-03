@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 
 import {
   Activity,
@@ -24,7 +25,6 @@ import {
   listIncidents,
   updateIncidentStatus,
   type ForecastPoint,
-  type IncidentSummary,
   type SocAnalysis,
 } from "./api";
 
@@ -856,10 +856,15 @@ function Overview({
 ========================================================= */
 
 function IncidentsPage() {
-  const [incidents, setIncidents] =
-    useState<IncidentSummary[]>(
-      [],
-    );
+  const {
+    data: incidents = [],
+    error: incidentListError,
+    isFetching: loading,
+    refetch: refetchIncidents,
+  } = useQuery({
+    queryKey: ["incidents"],
+    queryFn: ({ signal }) => listIncidents(signal),
+  });
 
   const [
     selectedIncident,
@@ -870,9 +875,6 @@ function IncidentsPage() {
       unknown
     > | null>(null);
 
-  const [loading, setLoading] =
-    useState(true);
-
   const [creating, setCreating] =
     useState(false);
 
@@ -880,33 +882,16 @@ function IncidentsPage() {
     useState<string | null>(
       null,
     );
+  const [loadErrorDismissed, setLoadErrorDismissed] =
+    useState(false);
 
   const [timestamp, setTimestamp] =
     useState("1499431310.0");
 
   async function loadIncidents() {
-    setLoading(true);
-    setError(null);
-
-    try {
-      const data =
-        await listIncidents();
-
-      setIncidents(data);
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Unable to load incidents.",
-      );
-    } finally {
-      setLoading(false);
-    }
+    setLoadErrorDismissed(false);
+    await refetchIncidents({ throwOnError: true });
   }
-
-  useEffect(() => {
-    void loadIncidents();
-  }, []);
 
   async function handleCreateIncident() {
     const numericTimestamp =
@@ -1046,7 +1031,9 @@ function IncidentsPage() {
         </div>
       </div>
 
-      {error && (
+      {(error ||
+        (!loadErrorDismissed &&
+          incidentListError)) && (
         <div className="error-banner">
           <AlertTriangle
             size={17}
@@ -1058,14 +1045,17 @@ function IncidentsPage() {
             </strong>
 
             <span>
-              {error}
+              {error ??
+                incidentListError?.message ??
+                "Unable to load incidents."}
             </span>
           </div>
 
           <button
-            onClick={() =>
-              setError(null)
-            }
+            onClick={() => {
+              setError(null);
+              setLoadErrorDismissed(true);
+            }}
           >
             ×
           </button>

@@ -1,13 +1,14 @@
 from sqlalchemy import text
 
-from backend.database import engine
+from backend.database import get_engine
 
-try:
-    with engine.connect() as connection:
+
+def main() -> None:
+    with get_engine().connect() as connection:
         result = connection.execute(text("SELECT version();"))
         print("Database connected successfully!")
         print(result.scalar())
 
-except Exception as error:
-    print("Database connection failed!")
-    print(error)
+
+if __name__ == "__main__":
+    main()

@@ -1102,7 +1102,7 @@ After the React application is initialized:
 
 ```powershell
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
@@ -1264,6 +1264,22 @@ Security considerations include:
 # Testing
 
 Testing will cover individual components and complete workflows.
+
+Copy `.env.example` to `.env` and replace its placeholders for local database use.
+Database-dependent API startup requires `DATABASE_URL`; importing backend modules
+does not connect to PostgreSQL. Incident integration tests require a separate
+PostgreSQL database whose name ends in `_test`. Create that database explicitly
+before configuring `TEST_DATABASE_URL`; the fixture initializes only incident
+tables there and rolls back each test's data transaction.
+
+```powershell
+python -m pytest tests -m "not integration" -q
+python -m pytest tests -m integration -q
+```
+
+Never point `TEST_DATABASE_URL` at the application database. The test fixture
+rejects the same database target and does not create, drop, or modify application
+tables.
 
 ## Unit Tests
 

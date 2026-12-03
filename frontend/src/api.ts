@@ -266,8 +266,10 @@ export async function createIncident(
   });
 }
 
-export async function listIncidents(): Promise<IncidentSummary[]> {
-  return request<IncidentSummary[]>("/api/incidents");
+export async function listIncidents(
+  signal?: AbortSignal,
+): Promise<IncidentSummary[]> {
+  return request<IncidentSummary[]>("/api/incidents", { signal });
 }
 
 export async function getIncident(
