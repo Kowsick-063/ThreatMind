@@ -310,6 +310,14 @@ def get_network_graph(
             "summary": {},
         }
 
+    try:
+        snapshot.validate()
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": f"Invalid graph snapshot: {exc}", "available": False},
+        ) from exc
+
     removed_set: set[int] = set()
     graph_impact: dict[str, Any] | None = None
     applied_intervention: dict[str, Any] | None = None
@@ -353,8 +361,6 @@ def get_network_graph(
 
     edges: list[dict[str, Any]] = []
     for idx, (src_idx, dst_idx) in enumerate(snapshot.edge_index.tolist()):
-        if src_idx >= len(snapshot.node_ids) or dst_idx >= len(snapshot.node_ids):
-            continue
         raw_edge_feats = (
             snapshot.edge_features[idx].tolist()
             if idx < len(snapshot.edge_features)

@@ -31,12 +31,14 @@ from __future__ import annotations
 
 from typing import Any
 
+from counterfactual.graph_interventions import edge_index_to_pairs
 from counterfactual.graph_counterfactual import compute_attack_surface
 from counterfactual.graph_simulator import get_graph_snapshot_by_timestamp
 from counterfactual.rollout import get_historical_sequence
 from decision.defense_decision import generate_defense_decision
 from decision.risk_analyzer import analyze_trajectory_risk
 from forecasting.trajectory import generate_attack_trajectory
+from graph_experiment.dataset import EDGE_FEATURE_NAMES, NODE_FEATURE_NAMES
 from soc.soc_explanation import generate_soc_explanation
 from soc.soc_response import build_soc_response
 
@@ -90,38 +92,11 @@ def _get_node_ids(snapshot: Any) -> list[Any]:
 
 
 def _get_edge_pairs(snapshot: Any) -> list[tuple[int, int]]:
-    """Extract source/destination node-index pairs."""
+    """Convert canonical ``(E, 2)`` edge rows to ordered source/destination pairs."""
     edge_index = getattr(snapshot, "edge_index", None)
-
     if edge_index is None:
-        return []
-
-    try:
-        sources = edge_index[0].tolist()
-        destinations = edge_index[1].tolist()
-    except (AttributeError, IndexError, TypeError):
-        return []
-
-    pairs: list[tuple[int, int]] = []
-
-    for source, destination in zip(
-        sources,
-        destinations,
-    ):
-        source_index = _safe_int(source, -1)
-        destination_index = _safe_int(destination, -1)
-
-        if source_index < 0 or destination_index < 0:
-            continue
-
-        pairs.append(
-            (
-                source_index,
-                destination_index,
-            )
-        )
-
-    return pairs
+        raise ValueError("Graph snapshot is missing edge_index.")
+    return edge_index_to_pairs(edge_index, len(_get_node_ids(snapshot)))
 
 
 def _extract_edge_metadata(
@@ -196,8 +171,14 @@ def _extract_edge_metadata(
         }
 
     if isinstance(value, list):
+        feature_values = [_to_python(item) for item in value]
         return {
-            "features": value,
+            "features": feature_values,
+            "features_by_name": {
+                name: feature_values[index]
+                for index, name in enumerate(EDGE_FEATURE_NAMES)
+                if index < len(feature_values)
+            },
         }
 
     return {
@@ -210,6 +191,7 @@ def _build_graph_topology(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Build real frontend topology from the graph snapshot."""
 
+    snapshot.validate()
     node_ids = _get_node_ids(snapshot)
     edge_pairs = _get_edge_pairs(snapshot)
 
@@ -227,6 +209,11 @@ def _build_graph_topology(
 
     for index, raw_node_id in enumerate(node_ids):
         node_id = str(raw_node_id)
+        raw_features = snapshot.node_features[index].tolist()
+        features = {
+            name: float(raw_features[column])
+            for column, name in enumerate(NODE_FEATURE_NAMES)
+        }
 
         node_data.append(
             {
@@ -235,6 +222,7 @@ def _build_graph_topology(
                 "type": "host",
                 "risk": 0.0,
                 "connected": index in connected_indices,
+                "features": features,
             }
         )
 
@@ -315,37 +303,10 @@ def _build_graph_data(
             "unique_services": 0,
         }
 
-    node_ids = _get_node_ids(snapshot)
-    edge_pairs = _get_edge_pairs(snapshot)
-
+    snapshot.validate()
     node_data, edge_data = _build_graph_topology(
         snapshot
     )
-
-    if not edge_pairs:
-        return {
-            "available": False,
-            "timestamp": _safe_float(
-                getattr(
-                    snapshot,
-                    "timestamp",
-                    timestamp,
-                )
-            ),
-
-            "nodes": len(node_ids),
-            "edges": 0,
-
-            "node_data": node_data,
-            "edge_data": [],
-
-            "node_count": len(node_ids),
-            "edge_count": 0,
-            "attack_surface_score": 0.0,
-            "unique_sources": 0,
-            "unique_destinations": 0,
-            "unique_services": 0,
-        }
 
     attack_surface = compute_attack_surface(
         snapshot

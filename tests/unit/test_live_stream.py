@@ -14,7 +14,6 @@ from backend.api import stream as stream_api
 from counterfactual.graph_simulator import get_graph_snapshot_by_timestamp
 from counterfactual.rollout import get_historical_sequence
 from preprocessing.ingestion.live_stream import LiveStreamManager, LiveWindowAggregator
-from soc.soc_orchestrator import run_soc_analysis
 
 
 def test_live_window_aggregator_bridges_short_gaps():
@@ -50,7 +49,7 @@ def test_live_window_aggregator_bridges_short_gaps():
 
 def test_live_stream_manager_feeds_rollout_graph_and_soc(monkeypatch: pytest.MonkeyPatch):
     manager = LiveStreamManager(buffer_capacity=120)
-    manager.auto_analyze = False
+    manager.auto_analyze = True
 
     monkeypatch.setattr("preprocessing.ingestion.live_stream.live_stream_manager", manager)
     monkeypatch.setattr("backend.api.stream.live_stream_manager", manager)
@@ -118,10 +117,21 @@ def test_live_stream_manager_feeds_rollout_graph_and_soc(monkeypatch: pytest.Mon
     graph_payload = network_api.get_network_graph(timestamp=latest_ts, intervention_type="BLOCK_SOURCE", target="192.168.10.15")
     assert graph_payload["available"] is True
     assert graph_payload["graph_impact"]["edges_removed"] >= 1
+    assert [
+        (edge["source"], edge["target"])
+        for edge in graph_payload["edges"]
+    ] == [("192.168.10.15", "192.168.10.50")]
 
-    soc_result = run_soc_analysis(latest_ts)
+    soc_result = manager.latest_analysis
+    assert soc_result is not None
     assert soc_result["status"] == "ANALYZED"
+    assert soc_result["timestamp"] == latest_ts
     assert soc_result["graph"]["available"] is True
+    assert [
+        (edge["source"], edge["target"])
+        for edge in soc_result["graph"]["edge_data"]
+    ] == [("192.168.10.15", "192.168.10.50")]
+    assert soc_result["risk"]["risk_level"] in {"LOW", "MODERATE", "HIGH"}
     assert len(soc_result["forecast"]["horizons"]) == 12
     assert len(soc_result["counterfactuals"]) == 7
 

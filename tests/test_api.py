@@ -125,6 +125,11 @@ def test_historical_graph_http_response(
     assert payload["available"] is True
     assert payload["nodes"]
     assert payload["edges"]
+    node_ids = {node["id"] for node in payload["nodes"]}
+    assert all(
+        edge["source"] in node_ids and edge["target"] in node_ids
+        for edge in payload["edges"]
+    )
 
 
 def test_historical_soc_and_forecast_http_responses(
@@ -146,6 +151,12 @@ def test_historical_soc_and_forecast_http_responses(
     soc_payload = soc_response.json()
     assert soc_payload["status"] == "ANALYZED"
     assert len(soc_payload["forecast"]["horizons"]) == 12
+    assert soc_payload["graph"]["available"] is True
+    soc_node_ids = {node["id"] for node in soc_payload["graph"]["node_data"]}
+    assert all(
+        edge["source"] in soc_node_ids and edge["target"] in soc_node_ids
+        for edge in soc_payload["graph"]["edge_data"]
+    )
 
     assert forecast_response.status_code == 200
     assert len(forecast_response.json()["trajectory"]) == 12

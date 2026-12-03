@@ -15,6 +15,7 @@ def compute_attack_surface(snapshot: GraphSnapshotData) -> dict[str, float]:
     - high_degree_targets: nodes receiving connections from multiple sources
     - composite_attack_surface: normalized combination of exposed channels and ports
     """
+    snapshot.validate()
     num_edges = len(snapshot.edge_index)
     if num_edges == 0:
         return {
@@ -61,6 +62,7 @@ def compute_communication_paths(
     Find directed communication paths in the graph snapshot (1-hop and 2-hop).
     Paths are labeled as graph communication paths.
     """
+    snapshot.validate()
     num_edges = len(snapshot.edge_index)
     if num_edges == 0:
         return []
@@ -103,6 +105,8 @@ def calculate_graph_impact(
     """
     Compute structured graph impact metrics comparing baseline to counterfactual.
     """
+    baseline.validate()
+    counterfactual.validate()
     base_nodes = set(baseline.edge_index.reshape(-1)) if len(baseline.edge_index) > 0 else set()
     cf_nodes = set(counterfactual.edge_index.reshape(-1)) if len(counterfactual.edge_index) > 0 else set()
     nodes_removed = max(0, len(base_nodes) - len(cf_nodes))

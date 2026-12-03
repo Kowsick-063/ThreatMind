@@ -89,7 +89,7 @@ def _snapshot_arrays(snapshot: dict[str, Any]):
     node_values = np.asarray(
         [[_numeric(node.get(name, 0.0)) for name in NODE_FEATURE_NAMES] for node in nodes],
         dtype=np.float32,
-    )
+    ).reshape(-1, len(NODE_FEATURE_NAMES))
 
     edges = sorted(
         snapshot.get("edges", []),
@@ -376,7 +376,11 @@ def prepare_graph_dataset(
             "sequence_indices": "fixed [sequence, 60] indices into snapshot arrays",
             "node_features": "flattened snapshot arrays with node_offsets[snapshot+1]",
             "node_ids": "flattened in the same order as snapshot node_features",
-            "edge_index": "directed local [source_node_index, destination_node_index] pairs per snapshot",
+            "edge_index": (
+                "directed (E, 2) rows; each row is "
+                "[source_node_index, destination_node_index] and aligns with "
+                "the edge_features row at the same index"
+            ),
             "edge_features": "flattened snapshot arrays with edge_offsets[snapshot+1]",
             "variable_graph_sizes": "ragged flattened snapshot arrays; no padding",
             "multi_value_edge_attributes": "numeric mean of sorted values; empty values become 0",

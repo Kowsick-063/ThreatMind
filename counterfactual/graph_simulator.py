@@ -3,7 +3,11 @@
 from typing import Any
 import numpy as np
 
-from counterfactual.graph_interventions import GraphSnapshotData, apply_graph_intervention
+from counterfactual.graph_interventions import (
+    GraphSnapshotData,
+    apply_graph_intervention,
+    validate_edge_index,
+)
 from counterfactual.graph_counterfactual import calculate_graph_impact, compute_attack_surface, compute_communication_paths
 from counterfactual.interventions import InterventionSpec, build_intervention
 from graph_experiment.dataset import GraphDataset, DATASET_FILE
@@ -58,16 +62,22 @@ def _get_graph_snapshot_from_db(timestamp: float | int | None) -> GraphSnapshotD
             return None
 
         raw = row.state_features["_graph_snapshot"]
+        node_ids = list(raw.get("node_ids", []))
         return GraphSnapshotData(
             timestamp=float(raw["timestamp"]),
             is_attack=int(raw.get("is_attack", 0)),
             label=int(raw.get("label", 0)),
-            node_ids=list(raw.get("node_ids", [])),
+            node_ids=node_ids,
             node_features=np.asarray(raw.get("node_features", []), dtype=np.float32).reshape(-1, 17),
-            edge_index=np.asarray(raw.get("edge_index", []), dtype=np.int64).reshape(-1, 2),
+            edge_index=validate_edge_index(
+                np.asarray(raw.get("edge_index", []), dtype=np.int64),
+                len(node_ids),
+            ),
             edge_features=np.asarray(raw.get("edge_features", []), dtype=np.float32).reshape(-1, 11),
             graph_features=np.asarray(raw.get("graph_features", []), dtype=np.float32).reshape(-1),
         )
+    except ValueError:
+        raise
     except Exception:
         return None
 

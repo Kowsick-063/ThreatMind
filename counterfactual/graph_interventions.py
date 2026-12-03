@@ -2,22 +2,85 @@
 
 from dataclasses import dataclass
 from typing import Any
+
 import numpy as np
 
 from counterfactual.interventions import InterventionSpec, build_intervention
 
 
+def validate_edge_index(edge_index: Any, node_count: int) -> np.ndarray:
+    """Validate canonical directed edge rows: ``edge_index[e] == [source, target]``."""
+    values = np.asarray(edge_index)
+    if values.size == 0 and values.shape == (0,):
+        values = np.empty((0, 2), dtype=np.int64)
+    if values.ndim != 2 or values.shape[1] != 2:
+        raise ValueError(
+            "edge_index must use canonical shape (E, 2), with one "
+            "[source_node_index, destination_node_index] pair per row; "
+            f"got shape {values.shape}."
+        )
+    if not np.issubdtype(values.dtype, np.integer):
+        raise ValueError(
+            "edge_index must contain integer node indices; "
+            f"got dtype {values.dtype}."
+        )
+    if node_count < 0:
+        raise ValueError("node_count cannot be negative.")
+    if values.size and (np.any(values < 0) or np.any(values >= node_count)):
+        raise ValueError(
+            f"edge_index contains node indices outside the valid range "
+            f"[0, {node_count - 1}]."
+        )
+    return values.astype(np.int64, copy=False)
+
+
+def edge_index_to_pairs(
+    edge_index: Any,
+    node_count: int,
+) -> list[tuple[int, int]]:
+    """Convert canonical ``(E, 2)`` edge rows to ordered ``(source, target)`` pairs."""
+    validated = validate_edge_index(edge_index, node_count)
+    return [(int(source), int(target)) for source, target in validated]
+
+
 @dataclass
 class GraphSnapshotData:
-    """In-memory representation of a graph snapshot."""
+    """Directed graph data; edge row ``e`` is ``[source, target]`` and aligns with feature row ``e``."""
+
     timestamp: float
     is_attack: int
     label: int
     node_ids: list[str]
-    node_features: np.ndarray  # (N, 17)
-    edge_index: np.ndarray     # (E, 2)
-    edge_features: np.ndarray  # (E, 11)
-    graph_features: np.ndarray # (10,)
+    node_features: np.ndarray
+    edge_index: np.ndarray
+    edge_features: np.ndarray
+    graph_features: np.ndarray
+
+    def __post_init__(self) -> None:
+        self.node_ids = list(self.node_ids)
+        self.node_features = np.asarray(self.node_features, dtype=np.float32)
+        self.edge_index = validate_edge_index(self.edge_index, len(self.node_ids))
+        self.edge_features = np.asarray(self.edge_features, dtype=np.float32)
+        self.graph_features = np.asarray(self.graph_features, dtype=np.float32)
+        self.validate()
+
+    def validate(self) -> None:
+        """Validate feature dimensions and row alignment without changing the snapshot."""
+        if self.node_features.shape != (len(self.node_ids), 17):
+            raise ValueError(
+                "node_features must have shape (N, 17) aligned with node_ids; "
+                f"got shape {self.node_features.shape} for {len(self.node_ids)} nodes."
+            )
+        validate_edge_index(self.edge_index, len(self.node_ids))
+        if self.edge_features.shape != (len(self.edge_index), 11):
+            raise ValueError(
+                "edge_features must have shape (E, 11) aligned with edge_index; "
+                f"got shape {self.edge_features.shape} for {len(self.edge_index)} edges."
+            )
+        if self.graph_features.shape != (10,):
+            raise ValueError(
+                f"graph_features must have shape (10,); got shape {self.graph_features.shape}."
+            )
 
     def copy(self) -> GraphSnapshotData:
         return GraphSnapshotData(
@@ -41,6 +104,7 @@ def apply_graph_intervention(
     Returns (new_snapshot, removed_edge_indices).
     Does NOT mutate the original snapshot.
     """
+    snapshot.validate()
     if not isinstance(intervention, InterventionSpec):
         if isinstance(intervention, dict):
             intervention = build_intervention(intervention.get("type", "NO_ACTION"), intervention.get("target", 0))
@@ -152,4 +216,5 @@ def apply_graph_intervention(
         avg_degree / 2.0,
     ], dtype=np.float32)
 
+    new_snap.validate()
     return new_snap, removed_indices
