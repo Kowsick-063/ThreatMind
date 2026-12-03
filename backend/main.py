@@ -7,7 +7,7 @@ from backend.api.forecast import router as forecast_router
 from backend.api.network import router as network_router
 from backend.api.incidents import router as incidents_router
 from backend.api.soc import router as soc_router
-
+from backend.api.network import router as network_router
 
 app = FastAPI(
     title="ThreatMind API",
@@ -30,6 +30,7 @@ app.include_router(forecast_router)
 app.include_router(decision_router)
 app.include_router(soc_router)
 app.include_router(incidents_router)
+app.include_router(network_router)
 
 
 @app.get("/")
