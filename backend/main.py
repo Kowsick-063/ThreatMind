@@ -1,9 +1,12 @@
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from backend.database import get_database_url
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+
+from backend.database import get_database_url, get_engine
 from backend.api.counterfactual import router as counterfactual_router
 from backend.api.decision import router as decision_router
 from backend.api.explain import router as explain_router
@@ -22,7 +25,6 @@ def _get_cors_origins() -> list[str]:
         "http://localhost:5173",
         "http://127.0.0.1:5173",
     ]
-from backend.api.network import router as network_router
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
@@ -53,7 +55,6 @@ app.include_router(decision_router)
 app.include_router(soc_router)
 app.include_router(incidents_router)
 app.include_router(stream_router)
-app.include_router(network_router)
 
 
 @app.get("/")
@@ -67,6 +68,19 @@ def root():
 
 @app.get("/health")
 def health():
+    try:
+        with get_engine().connect() as connection:
+            connection.execute(text("SELECT 1"))
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "status": "unavailable",
+                "service": "threatmind-backend",
+                "error": "Database connectivity check failed. Verify DATABASE_URL and database availability.",
+            },
+        ) from exc
+
     return {
         "status": "healthy",
         "service": "threatmind-backend",

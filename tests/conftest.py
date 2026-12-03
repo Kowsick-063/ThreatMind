@@ -9,8 +9,21 @@ from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
-from backend.database import Base
+from backend.database import Base, get_engine
 from backend.models.incident import IncidentLifecycleModel, IncidentModel
+
+
+@pytest.fixture(autouse=True)
+def isolate_application_database(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[None]:
+    """Keep application database access in tests isolated from developer databases."""
+    monkeypatch.setenv("DATABASE_URL", "sqlite+pysqlite:///:memory:")
+    get_engine.cache_clear()
+    yield
+    if get_engine.cache_info().currsize:
+        get_engine().dispose()
+    get_engine.cache_clear()
 
 
 class SessionSpy:

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -21,13 +23,6 @@ from counterfactual.graph_simulator import get_graph_snapshot_by_timestamp
 from counterfactual.interventions import build_intervention
 from graph_experiment.dataset import EDGE_FEATURE_NAMES, LABEL_NAMES, NODE_FEATURE_NAMES
 from models.world_model.create_sequences import FEATURES
-from __future__ import annotations
-
-import json
-from pathlib import Path
-from typing import Any
-
-from fastapi import APIRouter, HTTPException
 
 router = APIRouter(prefix="/api/network", tags=["Network"])
 
