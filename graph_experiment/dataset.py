@@ -7,11 +7,12 @@ from typing import Any, Iterator
 
 import numpy as np
 
+from backend.artifacts import get_artifact_path, require_artifact
 
 SNAPSHOT_FILE = Path("data/processed/graphs/friday_graph_snapshots.jsonl")
 SEQUENCE_FILE = Path("data/processed/graphs/friday_graph_sequences.jsonl")
-DATASET_FILE = Path("data/processed/graphs/graph_sequence_dataset.npz")
-METADATA_FILE = Path("data/processed/graphs/graph_sequence_dataset_metadata.json")
+DATASET_FILE = get_artifact_path("data/processed/graphs/graph_sequence_dataset.npz")
+METADATA_FILE = get_artifact_path("data/processed/graphs/graph_sequence_dataset_metadata.json")
 
 NODE_FEATURE_NAMES = [
     "packets_sent",
@@ -226,6 +227,8 @@ def _finalize_split(split: dict[str, list[Any]]) -> dict[str, np.ndarray]:
 class GraphDataset:
     def __init__(self, dataset_file: str | Path = DATASET_FILE):
         self.dataset_file = Path(dataset_file)
+        if self.dataset_file.resolve() == DATASET_FILE.resolve():
+            require_artifact("graph_sequence_dataset")
         self.archive = np.load(self.dataset_file, allow_pickle=False)
         self.arrays = {key: self.archive[key] for key in self.archive.files}
 

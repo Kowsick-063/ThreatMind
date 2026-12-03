@@ -4,17 +4,24 @@ import joblib
 import numpy as np
 import torch
 
+from backend.artifacts import (
+    ArtifactCompatibilityError,
+    get_artifact_path,
+    require_artifact,
+    require_feature_count,
+)
 from models.world_model.create_sequences import FEATURES, SEQUENCE_LENGTH
 from models.world_model.delta_lstm import DeltaLSTMWorldModel
 
 
-MODEL_FILE = Path("models/world_model/delta_lstm_world_model.pt")
-STATE_SCALER_FILE = Path("models/world_model/world_model_scaler.joblib")
-DELTA_SCALER_FILE = Path("models/world_model/delta_world_model_scaler.joblib")
+MODEL_FILE = get_artifact_path("models/world_model/delta_lstm_world_model.pt")
+STATE_SCALER_FILE = get_artifact_path("models/world_model/world_model_scaler.joblib")
+DELTA_SCALER_FILE = get_artifact_path("models/world_model/delta_world_model_scaler.joblib")
 HORIZON = 12
 
 
 def load_model():
+    require_artifact("delta_lstm_world_model")
     checkpoint = torch.load(
         MODEL_FILE,
         map_location="cpu",
@@ -30,10 +37,15 @@ def load_model():
     }
     for key, value in expected.items():
         if checkpoint.get(key) != value:
-            raise ValueError(
-                f"Delta model metadata mismatch for {key}: "
-                f"{checkpoint.get(key)!r} != {value!r}."
+            raise ArtifactCompatibilityError(
+                f"Artifact 'delta_lstm_world_model' has incompatible {key}: "
+                f"expected {value!r}, found {checkpoint.get(key)!r}."
             )
+    require_feature_count(
+        "delta_lstm_world_model",
+        checkpoint.get("input_size"),
+        len(FEATURES),
+    )
     model = DeltaLSTMWorldModel(
         input_size=checkpoint["input_size"],
         hidden_size=checkpoint["hidden_size"],
@@ -70,9 +82,21 @@ def recursive_delta_rollout(
     if model is None:
         model = load_model()
     if state_scaler is None:
+        require_artifact("world_model_scaler")
         state_scaler = joblib.load(STATE_SCALER_FILE)
     if delta_scaler is None:
+        require_artifact("delta_world_model_scaler")
         delta_scaler = joblib.load(DELTA_SCALER_FILE)
+    require_feature_count(
+        "world_model_scaler",
+        getattr(state_scaler, "n_features_in_", None),
+        len(FEATURES),
+    )
+    require_feature_count(
+        "delta_world_model_scaler",
+        getattr(delta_scaler, "n_features_in_", None),
+        len(FEATURES),
+    )
 
     current_sequence = sequence.copy()
     predictions = []

@@ -17,6 +17,11 @@ import joblib
 import numpy as np
 import torch
 
+from backend.artifacts import (
+    get_artifact_path,
+    require_artifact,
+    require_feature_count,
+)
 from counterfactual.rollout import _load_annotation_models, get_historical_sequence
 from forecasting.trajectory_explanation import generate_trajectory_explanation
 from forecasting.trajectory_fusion import fuse_trajectory_step
@@ -25,8 +30,8 @@ from models.world_model.delta_rollout import load_model as load_delta_model, rec
 from models.world_model.rollout import load_model as load_lstm_model
 
 
-_SCALER_PATH = Path("models/world_model/world_model_scaler.joblib")
-_DELTA_SCALER_PATH = Path("models/world_model/delta_world_model_scaler.joblib")
+_SCALER_PATH = get_artifact_path("models/world_model/world_model_scaler.joblib")
+_DELTA_SCALER_PATH = get_artifact_path("models/world_model/delta_world_model_scaler.joblib")
 HORIZON_STEPS = 12
 
 
@@ -108,7 +113,13 @@ def generate_attack_trajectory(
     # 3. Load model artifacts and scalers
     # ------------------------------------------------------------------
     lstm_model = load_lstm_model()
+    require_artifact("world_model_scaler")
     scaler = joblib.load(_SCALER_PATH)
+    require_feature_count(
+        "world_model_scaler",
+        getattr(scaler, "n_features_in_", None),
+        len(FEATURES),
+    )
     probability_model, category_estimator, calibrators = _load_annotation_models()
 
     delta_available = True
@@ -117,7 +128,13 @@ def generate_attack_trajectory(
     delta_scaler = None
     try:
         delta_model = load_delta_model()
+        require_artifact("delta_world_model_scaler")
         delta_scaler = joblib.load(_DELTA_SCALER_PATH)
+        require_feature_count(
+            "delta_world_model_scaler",
+            getattr(delta_scaler, "n_features_in_", None),
+            len(FEATURES),
+        )
     except Exception as exc:  # pragma: no cover
         delta_available = False
         delta_error = str(exc)

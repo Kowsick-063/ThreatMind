@@ -1040,8 +1040,8 @@ Create:
 Example:
 
 ```env
-DATABASE_URL=postgresql://postgres:YOUR_PASSWORD@localhost:5432/threatmind
-REDIS_URL=redis://localhost:6379/0
+DATABASE_URL=postgresql+psycopg2://USERNAME:PASSWORD@localhost:5432/threatmind
+TEST_DATABASE_URL=postgresql+psycopg2://USERNAME:PASSWORD@localhost:5432/threatmind_test
 ```
 
 Never commit `.env` to GitHub.
@@ -1050,21 +1050,313 @@ Use `.env.example` for safe configuration templates.
 
 ---
 
-# Database Setup
+# PostgreSQL Setup and Migrations
 
-Create the PostgreSQL database:
+The backend uses PostgreSQL and the installed `psycopg2-binary` driver. The
+development environment was checked with PostgreSQL 18.6. Create databases
+only after confirming they do not already exist. From PowerShell, an authorized
+PostgreSQL administrator can create a fresh application database and a
+separate integration-test database:
+
+```powershell
+& 'C:\Program Files\PostgreSQL\18\bin\psql.exe' -U postgres -d postgres -c 'CREATE DATABASE threatmind;'
+& 'C:\Program Files\PostgreSQL\18\bin\psql.exe' -U postgres -d postgres -c 'CREATE DATABASE threatmind_test;'
+```
+
+Replace the example role as appropriate. These commands create databases; they
+do not reset or modify existing databases. Put credentials only in the local,
+ignored `.env` file or the process environment, using placeholders from
+`.env.example`.
+
+For a **fresh** `threatmind` database, apply the schema:
+
+```powershell
+.\.venv\Scripts\python.exe -m alembic upgrade head
+.\.venv\Scripts\python.exe -m alembic current
+.\.venv\Scripts\python.exe -m alembic heads
+```
+
+The original Alembic revision is empty; a later corrective revision creates
+the current nine SQLAlchemy tables. Do not run that migration against a
+pre-existing application database until its schema has been inspected and
+compared. For a database that already contains the legacy schema, use the
+separate adoption procedure below; do not run `alembic upgrade head` directly.
+`create_tables.py` is a legacy `metadata.create_all` initializer for the
+network models, not a substitute for migration history. Do not use
+`alembic stamp head` to conceal a schema mismatch. Downgrade drops application
+tables and is permitted only on disposable test infrastructure:
+
+```powershell
+.\.venv\Scripts\python.exe -m alembic downgrade c9023999874c
+.\.venv\Scripts\python.exe -m alembic upgrade head
+```
+
+### Existing legacy database adoption
+
+The legacy starting revision is `c9023999874c`; the current head is
+`d34f61c2a809`. The existing `threatmind` database was inspected read-only.
+Its nine application tables match ORM metadata except
+`incidents.decision_basis`, which is `TEXT` instead of `JSONB`. At inspection,
+there were no incident rows; the other application tables contained existing
+network data. The application database was not changed.
+
+The adoption mechanism is deliberately separate from published migrations.
+It validates the actual database identity, starting revision, all nine
+application tables, ORM schema diff, indexes, keys, constraints, defaults,
+sequences, triggers, and dependent objects. It refuses any schema difference
+other than the expected `decision_basis` type. It then locks the Alembic
+version row and all nine tables, validates the data, and executes the explicit
+transactional conversion:
 
 ```sql
-CREATE DATABASE threatmind;
+ALTER TABLE public.incidents
+ALTER COLUMN decision_basis TYPE JSONB
+USING decision_basis::jsonb;
 ```
 
-Then configure:
+Only top-level JSON objects are compatible with the model's
+`Mapped[dict[str, Any]]` type and its `.get(...)` consumers. The known numeric
+decision fields, when present, must remain JSON numbers; keys are optional
+because consumers use defaults, and unknown fields are preserved. SQL `NULL`,
+empty text, invalid JSON, JSON `null`, arrays, scalars, wrong-typed decision
+fields, and duplicate object keys are rejected without rewriting values. A
+successful conversion preserves
+SQL `NULL` as SQL `NULL` at the PostgreSQL cast level, but the managed column
+is `NOT NULL`, so a legacy `NULL` row is rejected before conversion. JSONB
+normalizes whitespace and object-key ordering and collapses duplicate keys;
+duplicate keys are therefore rejected, and byte-for-byte text preservation
+is not claimed. SQL `NULL` remains distinct from the JSON value `null`.
 
-```env
-DATABASE_URL=postgresql://postgres:YOUR_PASSWORD@localhost:5432/threatmind
+The mechanism verifies row counts, sequence state, normalized JSONB value
+fingerprints, and the complete ORM schema before changing
+`alembic_version` from `c9023999874c` to `d34f61c2a809`. The conversion and
+revision update share one PostgreSQL transaction. If a check fails, the
+transaction rolls back. The migration history is not edited or blindly
+stamped.
+
+Phase 2C created a local backup and restored it to the isolated
+`threatmind_adoption_test` database. The adoption procedure completed there:
+the test clone is at `d34f61c2a809`, all nine tables match ORM metadata, and
+row counts, sequence state, and unaffected table-data fingerprints match the
+application database. Health, readiness, and the read-only incident list API
+also succeeded against staging. The original `threatmind` database remains at
+`c9023999874c` with `decision_basis TEXT`. No application-database adoption
+was run.
+
+#### Backup and staging rehearsal
+
+Use an existing secure PostgreSQL password file (`PGPASSFILE`); do not put a
+password in a command, process argument, DSN, or log. Keep the backup outside
+the repository in a user-restricted local directory. These PowerShell
+commands illustrate the authorized backup and staging workflow; confirm
+identities and verify that the staging database is absent before creating it.
+Adjust the non-secret host and role values to the local configuration:
+
+```powershell
+$pgBin = 'C:\Program Files\PostgreSQL\18\bin'
+$env:PGPASSFILE = Join-Path $env:APPDATA 'postgresql\pgpass.conf'
+$backupDir = Join-Path $env:LOCALAPPDATA 'ThreatMind\backups'
+New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+$backup = Join-Path $backupDir ('threatmind-before-adoption-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.dump')
+$dsn = 'host=localhost port=5432 dbname=threatmind user=postgres'
+& "$pgBin\pg_dump.exe" --no-password --format=custom --file $backup --dbname $dsn
+if ($LASTEXITCODE -ne 0) { throw 'pg_dump failed; do not continue.' }
+Get-FileHash -LiteralPath $backup -Algorithm SHA256
+& "$pgBin\pg_restore.exe" --list $backup | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'Backup archive validation failed.' }
+
+$adminDsn = 'host=localhost port=5432 dbname=postgres user=postgres'
+$adminDb = & "$pgBin\psql.exe" --no-password --dbname $adminDsn -Atc 'SELECT current_database()'
+if ($adminDb.Trim() -ne 'postgres') { throw 'Unexpected database identity.' }
+$exists = & "$pgBin\psql.exe" --no-password --dbname $adminDsn -Atc "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'threatmind_adoption_test')"
+if ($exists.Trim() -ne 'f') { throw 'Staging database already exists; do not overwrite it.' }
+& "$pgBin\psql.exe" --no-password --dbname $adminDsn -v ON_ERROR_STOP=1 -c 'CREATE DATABASE threatmind_adoption_test TEMPLATE template0'
+if ($LASTEXITCODE -ne 0) { throw 'Staging database creation failed.' }
+
+$stageDsn = 'host=localhost port=5432 dbname=threatmind_adoption_test user=postgres'
+$stageDb = & "$pgBin\psql.exe" --no-password --dbname $stageDsn -Atc 'SELECT current_database()'
+if ($stageDb.Trim() -ne 'threatmind_adoption_test') { throw 'Unexpected staging identity.' }
+$stageTables = & "$pgBin\psql.exe" --no-password --dbname $stageDsn -Atc "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"
+if ($stageTables.Trim() -ne '0') { throw 'Staging database is not empty; do not restore.' }
+& "$pgBin\pg_restore.exe" --no-password --exit-on-error --single-transaction --no-owner --dbname $stageDsn $backup
+if ($LASTEXITCODE -ne 0) { throw 'Staging restore failed.' }
 ```
 
-Database migrations will be managed as the schema develops.
+After restore, verify `current_database()` and revision
+`c9023999874c`, compare pre-migration row counts, and run the complete adoption
+checks on staging. With `DATABASE_URL` still configured for `threatmind`, run:
+
+```powershell
+.\.venv\Scripts\python.exe -m backend.schema_adoption --target staging
+```
+
+This command derives the staging URL from `DATABASE_URL` but verifies that the
+connected database is exactly `threatmind_adoption_test`. It never uses
+`alembic stamp` and does not change `threatmind`.
+
+#### Future application adoption
+
+Application adoption is a separate, explicitly authorized operation. Before
+running it, take and verify a fresh backup, complete a staging restore and
+adoption, compare all schema/data checks, and obtain developer authorization
+for an application maintenance window. Stop application writers first: the
+adoption takes `ACCESS EXCLUSIVE` locks on the version row and all nine
+application tables. Then verify `DATABASE_URL` targets `threatmind` and run
+only with that authorization:
+
+```powershell
+.\.venv\Scripts\python.exe -m backend.schema_adoption --target application --confirm-application-database-adoption
+```
+
+The command checks the connected database identity itself. Do not substitute
+`alembic upgrade head`, `alembic stamp head`, or a manual `ALTER TABLE` on a
+legacy database. If the transactional command fails, it leaves the legacy
+schema and revision intact. If a committed adoption must later be reversed,
+do not cast JSONB back to text or downgrade the published migration; restore
+the verified backup into a separate database, validate it, and switch the
+application only through a separately approved recovery procedure.
+
+### SQLAlchemy Schema Inventory
+
+The following is the current ORM metadata loaded by Alembic, not a claim about
+the inaccessible live application database. The definitions are in
+[backend/models/network.py](backend/models/network.py) and
+[backend/models/incident.py](backend/models/incident.py).
+
+| Table | Columns (type; `NOT NULL` unless marked `NULL`) | Keys, indexes, JSON |
+|---|---|---|
+| `network_sessions` | `id` integer PK; `source_ip`, `destination_ip` varchar(45); `source_port`, `destination_port` integer NULL; `protocol` varchar(20) NULL; `start_time` timestamp; `end_time` timestamp NULL; `duration` float NULL; `packets`, `bytes_transferred` integer NULL; `tcp_flags` varchar(50) NULL; `created_at` timestamp | No other indexes or unique constraints |
+| `network_events` | `id` integer PK; `session_id` integer NULL; `event_type` varchar(100); `timestamp` timestamp; `source_ip`, `destination_ip` varchar(45) NULL; `features` JSONB NULL; `created_at` timestamp | FK `session_id` → `network_sessions.id`; no ORM relationship or index |
+| `network_states` | `id` integer PK; `timestamp` timestamp; `window_size_seconds`, `node_count`, `edge_count` integer; `state_features` JSONB NULL; `anomaly_score` float NULL; `created_at` timestamp | No other indexes or unique constraints |
+| `predictions` | `id` integer PK; `state_id` integer NULL; `prediction_time` timestamp; `horizon` integer; `predicted_class` varchar(100); `probability` float; `model_name` varchar(100) NULL; `model_version` varchar(50) NULL; `explanation` JSONB NULL; `created_at` timestamp | FK `state_id` → `network_states.id`; no ORM relationship or index |
+| `attack_trajectories` | `id` integer PK; `prediction_id` integer NULL; `trajectory_index` integer; `probability` float; `trajectory` JSONB; `attack_stage` varchar(100) NULL; `created_at` timestamp | FK `prediction_id` → `predictions.id`; no ORM relationship or index |
+| `interventions` | `id` integer PK; `name`, `intervention_type` varchar(100); `target` varchar(255); `operational_cost`, `service_disruption` float; `description` text NULL; `created_at` timestamp | No other indexes or unique constraints |
+| `simulation_results` | `id` integer PK; `intervention_id` integer; `baseline_risk`, `simulated_risk`, `risk_reduction`, `defense_score` float; `simulated_state` JSONB NULL; `created_at` timestamp | FK `intervention_id` → `interventions.id`; no ORM relationship or index |
+| `incidents` | `id` integer PK; `incident_id` varchar(100); `timestamp` float; `status` varchar(30); `created_at`, `updated_at` timestamp with time zone; `risk_level` varchar(30); `peak_attack_probability` float; `peak_horizon` integer; `attack_category` varchar(100); `recommended_intervention`, `decision_basis`, `mitre_techniques`, `uncertainties`, `evidence` JSONB | Unique index on `incident_id`; indexes on `timestamp` and `status` |
+| `incident_lifecycle` | `id` integer PK; `incident_id` varchar(100); `status` varchar(30); `timestamp` timestamp with time zone | Index on `incident_id`; no FK to `incidents` in the current model |
+
+All primary keys are auto-incrementing integers. The ORM's `default=...`
+values (`window_size_seconds=5`, node/edge counts `0`, intervention costs
+`0`, and timestamps) are Python-side defaults; the migration does not add
+server defaults. The current model metadata contains no `graph_snapshots`,
+`soc_analysis_results`, or `mitre_techniques` table. Timestamp columns are
+timezone-naive for network/prediction tables and timezone-aware for incidents.
+
+## PostgreSQL Integration Tests
+
+Integration tests require a pre-created, dedicated PostgreSQL database whose
+name ends in `_test`. The fixture rejects non-PostgreSQL URLs and unsafe
+database names, applies Alembic migrations to that test database, and rolls
+back each test's data transaction. It does not create, drop, or reset a
+database. Set `TEST_DATABASE_URL` locally:
+
+```powershell
+$env:TEST_DATABASE_URL = 'postgresql+psycopg2://USERNAME:PASSWORD@localhost:5432/threatmind_test'
+.\.venv\Scripts\python.exe -m pytest -m integration -q
+```
+
+Keep `DATABASE_URL` configured for the application database, and never point
+`TEST_DATABASE_URL` at that same database. A missing test database or
+unavailable credentials are blockers; the fixture does not silently fall back
+to SQLite.
+
+## Model and Dataset Artifacts
+
+Serialized models and processed data are intentionally ignored by Git. The
+versioned [artifact manifest](backend/artifact_manifest.json) records the
+current local SHA-256, byte size, Git tracking state, role, producing and
+consuming modules, feature schema, and required/optional status for each
+catalogued artifact. Verify without training or loading serialized objects:
+
+```powershell
+.\.venv\Scripts\python.exe -m backend.artifacts verify
+```
+
+Exit code `0` means all required artifacts match; `1` means a required file is
+missing or differs; `2` means manifest/configuration validation failed. A
+custom root must preserve the manifest's relative `models\` and `data\` paths:
+
+```powershell
+$env:THREATMIND_ARTIFACT_ROOT = 'D:\approved-threatmind-artifacts'
+.\.venv\Scripts\python.exe -m backend.artifacts verify
+```
+
+Restore files only from an approved, trusted local copy; no artifact hosting
+URL or external distribution service is configured. The manifest hashes were
+recorded from this workspace and detect later changes, but do not independently
+authenticate the original source of ignored model files. Do not load a
+serialized artifact from an unverified source. No model was retrained or
+changed for this phase. No model release identifier or dataset version metadata
+was present, so the manifest's artifact `version` fields are `null`.
+
+The primary inference requirements are the LSTM checkpoint and scaler,
+probability/category estimators, twelve horizon calibrators, historical
+five-second labeled states, and graph dataset. Delta-LSTM, baseline classifiers,
+and temporal GNN artifacts are marked optional/experimental in the manifest.
+The API distinguishes liveness (`/`), database connectivity (`/health`), and
+database plus integrity of required inference artifacts (`/ready`). The CLI
+verifier does not deserialize model files; inference loaders check checkpoint
+architecture and feature dimensions before use. Missing, modified, or
+incompatible required artifacts produce an explicit unavailable response;
+no fake inference result is substituted.
+
+### Dataset inventory observed in this workspace
+
+These files are local, ignored data; sizes and counts are an inventory snapshot,
+not a promise that every checkout includes them. The CIC-IDS2017 dataset is
+identified in this repository, but its source URL and redistribution/license
+terms are not recorded here. Verify the source terms before redistributing any
+dataset.
+
+| Dataset | Path | Observed size / rows | Schema and role | Producer / consumer; requirement |
+|---|---|---:|---|---|
+| CIC-IDS2017 Friday PCAP | `data/raw/cicids2017/pcap/Friday-WorkingHours.pcap` | 8,839,309,056 bytes; packet count not scanned | Raw packet source; not hashed due to size | External CIC-IDS2017 input to `preprocessing/temporal/build_states_from_pcap.py` and `graph/graph_sequence_builder.py`; regeneration input |
+| CIC-IDS2017 source archives | `data/raw/cicids2017/GeneratedLabelledFlows.zip`; `MachineLearningCSV.zip` | 283,876,488; 235,102,953 bytes | Original dataset archives; accompanied by source `.md5` files | External source files; archive extraction / regeneration only |
+| Daily CIC-IDS2017 flow CSVs | `data/raw/cicids2017/*-WorkingHours*.csv` | Eight files; per-file details below | Raw flow exports | Consumed by `preprocessing/cicids2017/dataset_builder.py`; regeneration input |
+| Combined flow table | `data/processed/cicids2017/cicids2017_combined.csv` | 915,251,547 bytes; 2,634,984 rows | 78 flow fields plus `Label`; SHA-256 is in the manifest | Produced by `preprocessing/cicids2017/dataset_builder.py`; consumed by `state_features.py`, `network_state.py`, and `ml_dataset.py`; rebuild input |
+| Selected flow features | `data/processed/cicids2017/threatmind_state_features.csv` | 366,950,249 bytes; 2,634,984 rows | 21 flow features plus `Label` | Produced by `preprocessing/cicids2017/state_features.py`; downstream ML/evaluation input |
+| Aggregated network windows | `data/processed/cicids2017/threatmind_network_states.csv` | 803,406 bytes; 2,635 rows | 34 window/aggregate columns; windows are ordered from flow data, not verified packet-clock timestamps | Produced by `preprocessing/cicids2017/network_state.py`; consumed by `forecasting/baselines/network_state_dataset.py` |
+| Forecasting transitions | `data/processed/cicids2017/forecasting/X.csv`, `y.csv`, `transition_indices.csv` | 633,941; 633,941; 26,780 bytes; 2,633 transitions | 20 state features for each side of a transition plus current/next window indices | Produced from network windows by `forecasting/baselines/network_state_dataset.py`; baseline/evaluation input |
+| Friday temporal states | `data/processed/threatmind_friday_temporal_states.csv` | 1,656,813 bytes; 5,760 rows | Timestamp, window size, and 26 state features; five-second sequence | Produced by `preprocessing/temporal/build_states_from_pcap.py`; input to Friday labeling and graph construction |
+| Friday labeled states | `data/processed/threatmind_friday_labeled_states.csv` | 1,827,969 bytes; 5,760 rows | 26 state features, window size, timestamp, label and UTC fields; BENIGN 4,243, Bot 721, PortScan 555, DDoS 241 | Produced by `preprocessing/temporal/label_friday_states.py`; consumed by historical inference and `models/world_model/create_sequences.py` |
+| Next-state transitions | `data/processed/threatmind_next_state_dataset.csv` | 1,733,472 bytes; 5,730 rows | Current state, target label, and target timestamp; derived from contiguous five-second labeled states | Produced by `preprocessing/temporal/build_next_state_dataset.py`; consumed by forecasting baselines and evaluation |
+| LSTM sequence arrays | `data/processed/lstm_world_model_sequences.npz`; `data/processed/lstm_delta_world_model_sequences.npz` | 1,079,374; 1,862,034 bytes | 26-feature world-model/delta training and evaluation arrays; not needed by inference | Produced by the world-model sequence builders; consumed by LSTM training/evaluation |
+| Graph snapshots and sequences | `data/processed/graphs/friday_graph_snapshots.jsonl`; `friday_graph_sequences.jsonl` | 175,613,074; 10,134,094,417 bytes | Graph producer intermediates; sequence JSONL was not hashed or rescanned | Produced by `graph/graph_sequence_builder.py`; consumed by `graph_experiment/dataset.py` and graph APIs |
+| Graph model dataset | `data/processed/graphs/graph_sequence_dataset.npz` and `graph_sequence_dataset_metadata.json` | 5,101,032; 2,546 bytes | 5,760 graph snapshots; 17 node, 11 edge, 10 graph features; sequence length 60; train/validation/test counts 3,378/804/745 | Produced by `graph_experiment/dataset.py`; consumed by `counterfactual/graph_simulator.py` and temporal GNN inference |
+| CIC-IDS2017 ML split | `data/processed/cicids2017/ml/X_train.csv`, `X_test.csv`, `y_train.csv`, `y_test.csv` | 2,016,638 train and 504,160 test rows | 78 input features and one binary target; train/test class counts below | Produced by `preprocessing/cicids2017/ml_dataset.py`; consumed by `forecasting/baselines/cicids_random_forest.py` |
+| Evaluation outputs | `evaluation/results/` | Multiple small reports | Metrics, histories, and predictions; outputs, not source datasets | Produced by evaluation scripts; not runtime inputs |
+
+The eight raw flow CSVs have these observed row counts and byte sizes:
+
+| File | Bytes | Rows |
+|---|---:|---:|
+| `Friday-WorkingHours-Afternoon-DDos.pcap_ISCX.csv` | 77,123,859 | 225,745 |
+| `Friday-WorkingHours-Afternoon-PortScan.pcap_ISCX.csv` | 76,906,168 | 286,467 |
+| `Friday-WorkingHours-Morning.pcap_ISCX.csv` | 58,316,725 | 191,033 |
+| `Monday-WorkingHours.pcap_ISCX.csv` | 176,927,918 | 529,918 |
+| `Thursday-WorkingHours-Afternoon-Infilteration.pcap_ISCX.csv` | 83,102,436 | 288,602 |
+| `Thursday-WorkingHours-Morning-WebAttacks.pcap_ISCX.csv` | 52,023,263 | 170,366 |
+| `Tuesday-WorkingHours.pcap_ISCX.csv` | 135,078,995 | 445,909 |
+| `Wednesday-workingHours.pcap_ISCX.csv` | 225,166,395 | 692,703 |
+
+Observed combined-flow label counts are BENIGN 2,183,598; DoS Hulk 174,324;
+DDoS 128,019; PortScan 114,526; DoS GoldenEye 10,286; FTP-Patator 5,933;
+DoS slowloris 5,385; DoS Slowhttptest 5,228; SSH-Patator 3,545; Bot 1,950;
+Web Attack � Brute Force 1,470; Web Attack � XSS 652; Infiltration 36;
+Web Attack � Sql Injection 21; and Heartbleed 11. Several Web Attack labels
+contain the Unicode replacement character in the local CSV; the original
+label text was not reconstructed.
+The stratified ML split has 1,676,045 benign and 340,593 attack training rows,
+and 419,012 benign and 85,148 attack test rows (target 0=BENIGN, 1=ATTACK).
+The forecasting split has 2,633 rows and 20 features in each of `X.csv` and
+`y.csv`, with matching transition indices.
+
+SHA-256 values for catalogued model and dataset files are in the manifest.
+The 8.84-GB PCAP, 10.13-GB graph sequence JSONL, and large ML split CSVs are
+not part of the default hash-verification command. Processed data and model
+artifacts are ignored by `.gitignore`; `calibration_parameters.csv` is tracked.
+The manifest itself is tracked. Artifact producers and consumers are listed
+per entry there.
 
 ---
 
@@ -1269,17 +1561,24 @@ Copy `.env.example` to `.env` and replace its placeholders for local database us
 Database-dependent API startup requires `DATABASE_URL`; importing backend modules
 does not connect to PostgreSQL. Incident integration tests require a separate
 PostgreSQL database whose name ends in `_test`. Create that database explicitly
-before configuring `TEST_DATABASE_URL`; the fixture initializes only incident
-tables there and rolls back each test's data transaction.
+before configuring `TEST_DATABASE_URL`; the fixture applies Alembic migrations
+to that database and rolls back each test's data transaction.
 
 ```powershell
-python -m pytest tests -m "not integration" -q
-python -m pytest tests -m integration -q
+.\.venv\Scripts\python.exe -m pytest -m "not integration" -q
+.\.venv\Scripts\python.exe -m pytest -m integration -q
+.\.venv\Scripts\python.exe -m pytest -q --tb=short
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\python.exe -m backend.artifacts verify
+Set-Location frontend
+npm run lint
+npm run build
 ```
 
 Never point `TEST_DATABASE_URL` at the application database. The test fixture
-rejects the same database target and does not create, drop, or modify application
-tables.
+rejects the application database name and does not create, drop, or modify
+application tables. PostgreSQL integration tests skip when no dedicated test
+URL is configured; they do not fall back to SQLite.
 
 ## Unit Tests
 

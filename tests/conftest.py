@@ -4,13 +4,21 @@ import os
 from collections.abc import Callable, Iterator
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from sqlalchemy import create_engine
-from sqlalchemy.exc import ArgumentError, SQLAlchemyError
-from sqlalchemy.engine import make_url
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
-from backend.database import Base, get_engine
-from backend.models.incident import IncidentLifecycleModel, IncidentModel
+from backend.database import (
+    PROJECT_ROOT,
+    DatabaseConfigurationError,
+    get_engine,
+    validate_test_database_url,
+)
+
+
+APPLICATION_DATABASE_URL = os.getenv("DATABASE_URL")
 
 
 @pytest.fixture(autouse=True)
@@ -74,26 +82,18 @@ def isolated_incident_database(
         )
 
     try:
-        test_url = make_url(test_database_url)
-        application_url = (
-            make_url(os.environ["DATABASE_URL"])
-            if os.getenv("DATABASE_URL")
-            else None
+        test_url = validate_test_database_url(
+            test_database_url,
+            APPLICATION_DATABASE_URL,
         )
-    except (ArgumentError, TypeError, ValueError) as exc:
-        pytest.fail(f"Invalid database URL configuration: {type(exc).__name__}")
-
-    if test_url.get_backend_name() != "postgresql":
-        pytest.fail("TEST_DATABASE_URL must use PostgreSQL.")
-    if not test_url.database or not test_url.database.lower().endswith("_test"):
-        pytest.fail("TEST_DATABASE_URL must target a database ending in '_test'.")
-    if application_url and test_url.database == application_url.database:
-        pytest.fail("TEST_DATABASE_URL must not point to the application database.")
+    except DatabaseConfigurationError as exc:
+        pytest.fail(str(exc))
 
     engine = create_engine(test_url, pool_pre_ping=True)
-    tables = [IncidentModel.__table__, IncidentLifecycleModel.__table__]
     try:
-        Base.metadata.create_all(engine, tables=tables)
+        config = Config(str(PROJECT_ROOT / "alembic.ini"))
+        config.attributes["database_url"] = test_url
+        command.upgrade(config, "head")
         connection = engine.connect()
     except SQLAlchemyError as exc:
         engine.dispose()

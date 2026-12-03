@@ -10,6 +10,7 @@ import pandas as pd
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from backend.artifacts import require_artifact
 from counterfactual import rollout as rollout_module
 from counterfactual.graph_simulator import get_graph_dataset
 from models.world_model.create_sequences import SEQUENCE_LENGTH, WINDOW_SECONDS
@@ -111,6 +112,7 @@ def list_valid_timestamps(
                     },
                 )
         else:
+            require_artifact("historical_labeled_states")
             df = pd.read_csv(states_path)
             if "timestamp" not in df.columns:
                 raise HTTPException(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -88,6 +89,38 @@ def test_health_reports_database_unavailable(
     assert response.status_code == 503
     assert response.json()["detail"]["status"] == "unavailable"
     assert "DATABASE_URL" in response.json()["detail"]["error"]
+
+
+def test_readiness_checks_database_and_required_artifacts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "sqlite+pysqlite:///:memory:")
+    monkeypatch.delenv("THREATMIND_ARTIFACT_ROOT", raising=False)
+
+    with TestClient(app) as client:
+        response = client.get("/ready")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "ready"
+    assert response.json()["checks"]["database"]["status"] == "healthy"
+    assert response.json()["checks"]["inference_artifacts"]["status"] == "ready"
+
+
+def test_readiness_is_unavailable_when_required_artifacts_are_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "sqlite+pysqlite:///:memory:")
+    monkeypatch.setenv("THREATMIND_ARTIFACT_ROOT", str(tmp_path))
+
+    with TestClient(app) as client:
+        response = client.get("/ready")
+
+    assert response.status_code == 503
+    payload = response.json()["detail"]
+    assert payload["status"] == "unavailable"
+    assert payload["checks"]["inference_artifacts"]["status"] == "unavailable"
+    assert "lstm_world_model" in payload["checks"]["inference_artifacts"]["required_failures"]
 
 
 def test_historical_network_state_http_response(

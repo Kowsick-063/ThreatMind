@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from backend.artifacts import get_artifact_path, require_artifact
 from backend.database import SessionLocal, get_db
 from backend.models import NetworkEvent, NetworkSession, NetworkState
 from counterfactual import rollout as rollout_module
@@ -26,7 +27,7 @@ from models.world_model.create_sequences import FEATURES
 
 router = APIRouter(prefix="/api/network", tags=["Network"])
 
-GRAPH_PATH = Path("data/processed/graphs/friday_graph_snapshots.jsonl")
+GRAPH_PATH = get_artifact_path("data/processed/graphs/friday_graph_snapshots.jsonl")
 
 class NetworkEventCreate(BaseModel):
     """Input payload for recording a network event."""
@@ -186,6 +187,7 @@ def _load_csv_state(timestamp: float | None) -> dict[str, Any]:
     if not states_path.exists():
         raise FileNotFoundError(f"Historical state dataset not found: {states_path}.")
 
+    require_artifact("historical_labeled_states")
     df = pd.read_csv(states_path)
     if "timestamp" not in df.columns:
         raise ValueError("Historical state dataset is missing 'timestamp' column.")
@@ -422,6 +424,7 @@ def load_graph_snapshot(timestamp: float) -> dict[str, Any]:
             },
         )
 
+    require_artifact("graph_snapshots_jsonl")
     best_snapshot: dict[str, Any] | None = None
     best_distance = float("inf")
 

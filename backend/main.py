@@ -1,12 +1,18 @@
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
-from backend.database import get_database_url, get_engine
+from backend.artifacts import ArtifactError, verify_artifacts
+from backend.database import (
+    DatabaseConfigurationError,
+    get_database_url,
+    get_engine,
+)
 from backend.api.counterfactual import router as counterfactual_router
 from backend.api.decision import router as decision_router
 from backend.api.explain import router as explain_router
@@ -38,6 +44,23 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(ArtifactError)
+async def artifact_error_handler(
+    _: Request,
+    exc: ArtifactError,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={
+            "detail": {
+                "status": "unavailable",
+                "service": "inference",
+                "error": str(exc),
+            }
+        },
+    )
 
 
 app.add_middleware(
@@ -85,3 +108,40 @@ def health():
         "status": "healthy",
         "service": "threatmind-backend",
     }
+
+
+@app.get("/ready")
+def readiness():
+    database_ready = True
+    try:
+        with get_engine().connect() as connection:
+            connection.execute(text("SELECT 1"))
+    except (DatabaseConfigurationError, SQLAlchemyError):
+        database_ready = False
+
+    try:
+        artifact_report = verify_artifacts(required_only=True)
+    except ArtifactError as exc:
+        artifact_report = {
+            "ready": False,
+            "required_failures": [],
+            "error": str(exc),
+        }
+
+    inference_ready = artifact_report["ready"]
+    response = {
+        "status": "ready" if database_ready and inference_ready else "unavailable",
+        "checks": {
+            "database": {
+                "status": "healthy" if database_ready else "unavailable",
+            },
+            "inference_artifacts": {
+                "status": "ready" if inference_ready else "unavailable",
+                "required_failures": artifact_report["required_failures"],
+                "error": artifact_report.get("error"),
+            },
+        },
+    }
+    if not database_ready or not inference_ready:
+        raise HTTPException(status_code=503, detail=response)
+    return response

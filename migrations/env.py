@@ -27,6 +27,7 @@ from backend.models import (
     Intervention,
     SimulationResult,
 )
+from backend.models.incident import IncidentLifecycleModel, IncidentModel
 
 target_metadata = Base.metadata
 
@@ -48,7 +49,7 @@ def run_migrations_offline() -> None:
     script output.
 
     """
-    url = get_database_url()
+    url = config.attributes.get("database_url") or get_database_url()
     context.configure(
         url=url,
         target_metadata=target_metadata,
@@ -69,15 +70,24 @@ def run_migrations_online() -> None:
     """
     from sqlalchemy import create_engine
 
+    existing_connection = config.attributes.get("connection")
+    if existing_connection is not None:
+        context.configure(
+            connection=existing_connection,
+            target_metadata=target_metadata,
+        )
+
+        with context.begin_transaction():
+            context.run_migrations()
+        return
+
     connectable = create_engine(
-        get_database_url(),
+        config.attributes.get("database_url") or get_database_url(),
         poolclass=pool.NullPool,
     )
 
     with connectable.connect() as connection:
-        context.configure(
-            connection=connection, target_metadata=target_metadata
-        )
+        context.configure(connection=connection, target_metadata=target_metadata)
 
         with context.begin_transaction():
             context.run_migrations()

@@ -5,6 +5,12 @@ import numpy as np
 import pandas as pd
 import torch
 
+from backend.artifacts import (
+    ArtifactCompatibilityError,
+    get_artifact_path,
+    require_artifact,
+    require_feature_count,
+)
 from models.world_model.create_sequences import (
     FEATURES,
     INPUT_FILE,
@@ -17,12 +23,8 @@ from models.world_model.lstm_world_model import LSTMWorldModel
 from models.world_model.train_lstm import chronological_split
 
 
-MODEL_FILE = Path(
-    "models/world_model/lstm_world_model.pt"
-)
-SCALER_FILE = Path(
-    "models/world_model/world_model_scaler.joblib"
-)
+MODEL_FILE = get_artifact_path("models/world_model/lstm_world_model.pt")
+SCALER_FILE = get_artifact_path("models/world_model/world_model_scaler.joblib")
 METRICS_FILE = Path(
     "evaluation/results/rollout_metrics.csv"
 )
@@ -36,9 +38,18 @@ HORIZON = 12
 
 
 def load_test_sequences():
+    require_artifact("world_model_training_sequences")
     archive = np.load(SEQUENCE_FILE)
+    sequences = archive["X"]
+    expected_shape = (SEQUENCE_LENGTH, len(FEATURES))
+    if sequences.ndim != 3 or sequences.shape[1:] != expected_shape:
+        raise ArtifactCompatibilityError(
+            "Artifact 'world_model_training_sequences' has incompatible "
+            f"input shape: expected (N, {expected_shape[0]}, "
+            f"{expected_shape[1]}), found {sequences.shape}."
+        )
     split_data = chronological_split(
-        archive["X"],
+        sequences,
         archive["y"],
         archive["current_timestamps"],
         archive["target_timestamps"],
@@ -47,6 +58,7 @@ def load_test_sequences():
 
 
 def load_model():
+    require_artifact("lstm_world_model")
     checkpoint = torch.load(
         MODEL_FILE,
         map_location="cpu",
@@ -60,10 +72,17 @@ def load_model():
         "sequence_length": SEQUENCE_LENGTH,
     }
     for key, value in expected.items():
-        if checkpoint[key] != value:
-            raise ValueError(
-                f"Model architecture metadata mismatch for {key}."
+        actual = checkpoint.get(key)
+        if actual != value:
+            raise ArtifactCompatibilityError(
+                f"Artifact 'lstm_world_model' has incompatible {key}: "
+                f"expected {value!r}, found {actual!r}."
             )
+    require_feature_count(
+        "lstm_world_model",
+        checkpoint.get("input_size"),
+        len(FEATURES),
+    )
 
     model = LSTMWorldModel(
         input_size=checkpoint["input_size"],
@@ -241,7 +260,13 @@ def write_example(test, eligible, example_index, predicted, actual):
 def main():
     states = load_states()
     test = load_test_sequences()
+    require_artifact("world_model_scaler")
     scaler = joblib.load(SCALER_FILE)
+    require_feature_count(
+        "world_model_scaler",
+        getattr(scaler, "n_features_in_", None),
+        len(FEATURES),
+    )
     model = load_model()
     timestamp_index = build_timestamp_index(states)
     eligible = find_eligible_sequences(test, timestamp_index)

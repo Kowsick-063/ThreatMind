@@ -4,16 +4,22 @@ import joblib
 import numpy as np
 import torch
 
+from backend.artifacts import get_artifact_path, require_artifact
 from graph_experiment.dataset import EDGE_FEATURE_NAMES, GRAPH_FEATURE_NAMES, NODE_FEATURE_NAMES
 from graph_experiment.delta_temporal_gnn import DeltaTemporalGNNWorldModel
 
 
-CHECKPOINT_FILE = Path("graph_experiment/artifacts/delta_temporal_gnn_world_model.pt")
-STATE_SCALER_FILE = Path("data/processed/graphs/temporal_gnn_scaler.joblib")
-DELTA_SCALER_FILE = Path("data/processed/graphs/delta_temporal_gnn_scaler.joblib")
+CHECKPOINT_FILE = get_artifact_path(
+    "graph_experiment/artifacts/delta_temporal_gnn_world_model.pt"
+)
+STATE_SCALER_FILE = get_artifact_path("data/processed/graphs/temporal_gnn_scaler.joblib")
+DELTA_SCALER_FILE = get_artifact_path(
+    "data/processed/graphs/delta_temporal_gnn_scaler.joblib"
+)
 
 
 def load_model():
+    require_artifact("delta_temporal_gnn_checkpoint")
     checkpoint = torch.load(CHECKPOINT_FILE, map_location="cpu", weights_only=True)
     model = DeltaTemporalGNNWorldModel(
         node_dim=checkpoint["node_dim"],
@@ -32,8 +38,10 @@ def predict_next_delta(sequence, model=None, state_scalers=None, delta_scaler=No
     if model is None:
         model = load_model()
     if state_scalers is None:
+        require_artifact("temporal_gnn_scaler")
         state_scalers = joblib.load(STATE_SCALER_FILE)
     if delta_scaler is None:
+        require_artifact("delta_temporal_gnn_scaler")
         delta_scaler = joblib.load(DELTA_SCALER_FILE)
     prepared = [
         {

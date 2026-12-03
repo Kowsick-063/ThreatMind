@@ -8,6 +8,7 @@ from backend.database import (
     DatabaseConfigurationError,
     PROJECT_ROOT,
     get_database_url,
+    validate_test_database_url,
 )
 
 
@@ -42,3 +43,39 @@ def test_importing_database_does_not_require_configuration(
     from backend import database
 
     assert database.get_engine.cache_info().currsize == 0
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "sqlite+pysqlite:///:memory:",
+        "postgresql+psycopg2://user:password@localhost/threatmind",
+        "not-a-database-url",
+    ],
+)
+def test_test_database_url_rejects_non_postgresql_or_unsafe_names(
+    url: str,
+) -> None:
+    with pytest.raises(DatabaseConfigurationError):
+        validate_test_database_url(url)
+
+
+def test_test_database_url_rejects_application_database_name() -> None:
+    with pytest.raises(
+        DatabaseConfigurationError,
+        match="must not target the application database",
+    ):
+        validate_test_database_url(
+            "postgresql+psycopg2://user:password@localhost/threatmind_test",
+            "postgresql+psycopg2://user:password@localhost/threatmind_test",
+        )
+
+
+def test_test_database_url_accepts_dedicated_postgresql_database() -> None:
+    url = validate_test_database_url(
+        "postgresql+psycopg2://user:password@localhost/threatmind_test",
+        "postgresql+psycopg2://user:password@localhost/threatmind",
+    )
+
+    assert url.database == "threatmind_test"
+    assert url.get_backend_name() == "postgresql"

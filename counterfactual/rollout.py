@@ -9,6 +9,11 @@ import numpy as np
 import pandas as pd
 import torch
 
+from backend.artifacts import (
+    get_artifact_path,
+    require_artifact,
+    require_feature_count,
+)
 from counterfactual.interventions import InterventionSpec, build_intervention
 from counterfactual.scoring import score_risk
 from counterfactual.state_transformer import apply_intervention
@@ -22,10 +27,10 @@ from models.world_model.create_sequences import (
 from models.world_model.rollout import load_model
 
 
-_CALIBRATOR_DIR = Path("models/world_model/calibrators")
-_APM_PATH = Path("models/world_model/attack_probability_model.joblib")
-_ACE_PATH = Path("models/world_model/attack_category_estimation.joblib")
-_SCALER_PATH = Path("models/world_model/world_model_scaler.joblib")
+_CALIBRATOR_DIR = get_artifact_path("models/world_model/calibrators")
+_APM_PATH = get_artifact_path("models/world_model/attack_probability_model.joblib")
+_ACE_PATH = get_artifact_path("models/world_model/attack_category_estimation.joblib")
+_SCALER_PATH = get_artifact_path("models/world_model/world_model_scaler.joblib")
 _HISTORICAL_STATES_PATH = INPUT_FILE
 
 # ---------------------------------------------------------------------------
@@ -54,30 +59,43 @@ def _load_annotation_models() -> tuple[AttackProbabilityModel, AttackCategoryEst
     ):
         return _probability_model, _category_estimator, _calibrators
 
-    if not _APM_PATH.exists():
-        raise FileNotFoundError(
-            f"AttackProbabilityModel artifact not found: {_APM_PATH}. "
-            "Re-run the training pipeline before starting the server."
-        )
-    if not _ACE_PATH.exists():
-        raise FileNotFoundError(
-            f"AttackCategoryEstimator artifact not found: {_ACE_PATH}. "
-            "Re-run the training pipeline before starting the server."
-        )
+    require_artifact("attack_probability_model")
+    require_artifact("attack_category_estimator")
+    probability_model = AttackProbabilityModel.load(_APM_PATH)
+    category_estimator = AttackCategoryEstimator.load(_ACE_PATH)
 
-    _probability_model = AttackProbabilityModel.load(_APM_PATH)
-    _category_estimator = AttackCategoryEstimator.load(_ACE_PATH)
-
-    _calibrators = {}
+    calibrators = {}
     for horizon in range(1, 13):
         path = _CALIBRATOR_DIR / f"horizon_{horizon:02d}.joblib"
-        if not path.exists():
-            raise FileNotFoundError(
-                f"Platt calibrator not found: {path}. "
-                "Re-run calibrate_probability_horizons before starting the server."
-            )
-        _calibrators[horizon] = joblib.load(path)
+        require_artifact(f"attack_probability_calibrator_h{horizon:02d}")
+        calibrators[horizon] = joblib.load(path)
 
+    require_feature_count(
+        "attack_probability_model",
+        getattr(getattr(probability_model, "model", None), "n_features_in_", None),
+        len(FEATURES),
+    )
+    centroids = getattr(category_estimator, "centroids_", None)
+    category_feature_count = (
+        centroids.shape[1]
+        if isinstance(centroids, np.ndarray) and centroids.ndim == 2
+        else None
+    )
+    require_feature_count(
+        "attack_category_estimator",
+        category_feature_count,
+        len(FEATURES),
+    )
+    for horizon, calibrator in calibrators.items():
+        require_feature_count(
+            f"attack_probability_calibrator_h{horizon:02d}",
+            getattr(calibrator, "n_features_in_", None),
+            1,
+        )
+
+    _probability_model = probability_model
+    _category_estimator = category_estimator
+    _calibrators = calibrators
     return _probability_model, _category_estimator, _calibrators
 
 
@@ -215,6 +233,7 @@ def get_historical_sequence(
             f"Historical state dataset not found: {_HISTORICAL_STATES_PATH}."
         )
 
+    require_artifact("historical_labeled_states")
     data = pd.read_csv(_HISTORICAL_STATES_PATH)
     required_columns = ["timestamp", *FEATURES]
     missing_columns = [
@@ -378,7 +397,13 @@ def generate_baseline_trajectory(
     if forecasting_model is None:
         forecasting_model = load_model()
     if scaler is None:
+        require_artifact("world_model_scaler")
         scaler = joblib.load(str(_SCALER_PATH))
+    require_feature_count(
+        "world_model_scaler",
+        getattr(scaler, "n_features_in_", None),
+        len(FEATURES),
+    )
 
     probability_model, category_estimator, calibrators = _load_annotation_models()
 
@@ -462,7 +487,13 @@ def simulate_counterfactual(
     if forecasting_model is None:
         forecasting_model = load_model()
     if scaler is None:
+        require_artifact("world_model_scaler")
         scaler = joblib.load(str(_SCALER_PATH))
+    require_feature_count(
+        "world_model_scaler",
+        getattr(scaler, "n_features_in_", None),
+        len(FEATURES),
+    )
 
     probability_model, category_estimator, calibrators = _load_annotation_models()
 

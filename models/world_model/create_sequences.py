@@ -3,13 +3,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from backend.artifacts import get_artifact_path
 
-INPUT_FILE = Path(
-    "data/processed/threatmind_friday_labeled_states.csv"
-)
-SEQUENCE_FILE = Path(
-    "data/processed/lstm_world_model_sequences.npz"
-)
+INPUT_FILE = get_artifact_path("data/processed/threatmind_friday_labeled_states.csv")
+SEQUENCE_FILE = get_artifact_path("data/processed/lstm_world_model_sequences.npz")
 SEQUENCE_LENGTH = 60
 WINDOW_SECONDS = 5
 

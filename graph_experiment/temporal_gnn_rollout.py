@@ -6,6 +6,7 @@ import joblib
 import numpy as np
 import torch
 
+from backend.artifacts import get_artifact_path, require_artifact
 from graph_experiment.dataset import (
     EDGE_FEATURE_NAMES,
     GRAPH_FEATURE_NAMES,
@@ -15,11 +16,14 @@ from graph_experiment.dataset import (
 from graph_experiment.temporal_gnn import TemporalGNNWorldModel
 
 
-CHECKPOINT_FILE = Path("graph_experiment/artifacts/temporal_gnn_world_model.pt")
-SCALER_FILE = Path("data/processed/graphs/temporal_gnn_scaler.joblib")
+CHECKPOINT_FILE = get_artifact_path(
+    "graph_experiment/artifacts/temporal_gnn_world_model.pt"
+)
+SCALER_FILE = get_artifact_path("data/processed/graphs/temporal_gnn_scaler.joblib")
 
 
 def load_model():
+    require_artifact("temporal_gnn_checkpoint")
     checkpoint = torch.load(CHECKPOINT_FILE, map_location="cpu", weights_only=True)
     model = TemporalGNNWorldModel(
         node_dim=checkpoint["node_dim"],
@@ -55,6 +59,7 @@ def predict_next_graph(sequence, model=None, scalers=None):
     if model is None:
         model = load_model()
     if scalers is None:
+        require_artifact("temporal_gnn_scaler")
         scalers = joblib.load(SCALER_FILE)
     with torch.no_grad():
         outputs = model(_prepare_sequence(sequence, scalers))
