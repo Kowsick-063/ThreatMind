@@ -8,6 +8,11 @@ body,
   padding: 0;
 }
 
+html {
+  background: #07111f;
+}
+
 body {
+  min-width: 320px;
   overflow-x: hidden;
 }

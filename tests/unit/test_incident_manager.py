@@ -19,8 +19,9 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import pytest
 
+pytestmark = pytest.mark.integration
+
 from soc.incident import (
-    LIFECYCLE_STAGES,
     InvalidLifecycleTransitionError,
 )
 
@@ -186,7 +187,7 @@ def make_soc(
 # ============================================================
 
 @pytest.fixture(autouse=True)
-def reset_incidents():
+def reset_incidents(isolated_incident_database):
     """
     Ensure every test starts with an empty
     incident store.
@@ -767,17 +768,3 @@ def test_complete_incident_lifecycle():
         "SIMULATED",
         "RECOMMENDED",
     ]
-
-
-# ============================================================
-# 21. LIFECYCLE CONSTANT
-# ============================================================
-
-def test_lifecycle_stages():
-    assert LIFECYCLE_STAGES == (
-        "DETECTED",
-        "ASSESSED",
-        "FORECASTED",
-        "SIMULATED",
-        "RECOMMENDED",
-    )

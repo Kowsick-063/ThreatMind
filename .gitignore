@@ -1,5 +1,7 @@
 # Environment
 .env
+.env.*
+!.env.example
 .venv/
 venv/
 env/
@@ -8,6 +10,8 @@ env/
 __pycache__/
 *.py[cod]
 *.pyo
+.mypy_cache/
+.ruff_cache/
 
 # IDE
 .vscode/
@@ -39,8 +43,16 @@ data/processed/
 # Test / coverage
 .pytest_cache/
 .coverage
+.coverage.*
+coverage.xml
 htmlcov/
 
 # Temporary files
 *.tmp
 *.temp
+*.swp
+*.swo
+node_modules/
+dist/
+build/
+frontend/dist/

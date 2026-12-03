@@ -1,4 +1,4 @@
-from backend.database import Base, engine
+from backend.database import Base, get_engine
 from backend.models import (
     NetworkSession,
     NetworkEvent,
@@ -9,8 +9,13 @@ from backend.models import (
     SimulationResult,
 )
 
-print("Creating ThreatMind database tables...")
+def main() -> None:
+    print("Creating ThreatMind database tables...")
 
-Base.metadata.create_all(bind=engine)
+    Base.metadata.create_all(bind=get_engine())
 
-print("Database tables created successfully!")
+    print("Database tables created successfully!")
+
+
+if __name__ == "__main__":
+    main()

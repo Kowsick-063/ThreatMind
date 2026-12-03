@@ -1,7 +1,9 @@
 import os
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from backend.database import get_database_url
 from backend.api.counterfactual import router as counterfactual_router
 from backend.api.decision import router as decision_router
 from backend.api.explain import router as explain_router
@@ -20,12 +22,19 @@ def _get_cors_origins() -> list[str]:
         "http://localhost:5173",
         "http://127.0.0.1:5173",
     ]
+from backend.api.network import router as network_router
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    get_database_url()
+    yield
 
 
 app = FastAPI(
     title="ThreatMind API",
     description="Predictive Cyber Attack World Model with Counterfactual Defense Planning",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 
@@ -44,6 +53,7 @@ app.include_router(decision_router)
 app.include_router(soc_router)
 app.include_router(incidents_router)
 app.include_router(stream_router)
+app.include_router(network_router)
 
 
 @app.get("/")
