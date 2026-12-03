@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from backend.services.persistence import persist_compare_results
 from decision.defense_decision import generate_defense_decision
 
 router = APIRouter(prefix="/api/decision", tags=["Decision"])
@@ -33,7 +34,7 @@ def recommend_defense(request: DecisionRecommendRequest) -> dict[str, Any]:
       - Defense score ranking and explainability
     """
     try:
-        return generate_defense_decision(timestamp=request.timestamp)
+        result = generate_defense_decision(timestamp=request.timestamp)
     except ValueError as exc:
         raise HTTPException(
             status_code=422,
@@ -52,6 +53,14 @@ def recommend_defense(request: DecisionRecommendRequest) -> dict[str, Any]:
                 "available": False,
             },
         ) from exc
+
+    sim_ids = persist_compare_results(
+        result.get("interventions", []),
+        timestamp=request.timestamp,
+    )
+    if sim_ids:
+        result["simulation_ids"] = sim_ids
+    return result
 
 
 __all__ = ["router"]

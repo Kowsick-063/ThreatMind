@@ -6,8 +6,8 @@ from pydantic import BaseModel, Field
 
 
 class InterventionInput(BaseModel):
-    type: str = Field(..., description="Simulation-only intervention type")
-    target: int | str = Field(default=0, description="Intervention target")
+    type: str = Field(..., description="Simulation-only intervention type", examples=["BLOCK_PORT"])
+    target: int | str = Field(default=0, description="Intervention target", examples=[80])
 
 
 class CounterfactualRequest(BaseModel):

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from soc.incident import LIFECYCLE_STAGES, InvalidLifecycleTransitionError
@@ -12,11 +12,14 @@ from soc.incident_manager import (
     DuplicateIncidentError,
     IncidentNotFoundError,
     create_incident,
+    delete_incident,
     get_incident,
     list_incidents,
     update_incident_status,
 )
 from soc.soc_orchestrator import run_soc_analysis
+
+VALID_RISK_LEVELS = ("LOW", "MODERATE", "HIGH")
 
 router = APIRouter(prefix="/api/incidents", tags=["Incidents"])
 
@@ -61,9 +64,36 @@ def create(request: CreateIncidentRequest) -> dict[str, Any]:
 
 
 @router.get("")
-def index() -> list[dict[str, Any]]:
-    """List all incidents, newest first."""
-    return list_incidents()
+def index(
+    status: str | None = Query(
+        default=None,
+        description=f"Optional status filter. One of: {', '.join(LIFECYCLE_STAGES)}",
+    ),
+    risk_level: str | None = Query(
+        default=None,
+        description=f"Optional risk level filter. One of: {', '.join(VALID_RISK_LEVELS)}",
+    ),
+) -> list[dict[str, Any]]:
+    """List all incidents, newest first, with optional status and risk_level filters."""
+    normalized_status: str | None = None
+    if status is not None:
+        normalized_status = status.upper().strip()
+        if normalized_status not in LIFECYCLE_STAGES:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": f"Unknown status: '{status}'. Allowed: {', '.join(LIFECYCLE_STAGES)}."},
+            )
+
+    normalized_risk: str | None = None
+    if risk_level is not None:
+        normalized_risk = risk_level.upper().strip()
+        if normalized_risk not in VALID_RISK_LEVELS:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": f"Unknown risk_level: '{risk_level}'. Allowed: {', '.join(VALID_RISK_LEVELS)}."},
+            )
+
+    return list_incidents(status=normalized_status, risk_level=normalized_risk)
 
 
 @router.get("/{incident_id}")
@@ -87,9 +117,21 @@ def update_status(incident_id: str, request: UpdateStatusRequest) -> dict[str, A
     try:
         return update_incident_status(incident_id, target)
     except IncidentNotFoundError as exc:
-        raise HTTPException(status_code=404, detail={"error": str(exc)}) from exc
+        msg = exc.args[0] if exc.args else str(exc)
+        raise HTTPException(status_code=404, detail={"error": msg}) from exc
     except InvalidLifecycleTransitionError as exc:
         raise HTTPException(status_code=409, detail={"error": str(exc)}) from exc
+
+
+@router.delete("/{incident_id}")
+def remove(incident_id: str) -> dict[str, Any]:
+    """Delete an incident and its lifecycle history."""
+    try:
+        delete_incident(incident_id)
+    except IncidentNotFoundError as exc:
+        msg = exc.args[0] if exc.args else str(exc)
+        raise HTTPException(status_code=404, detail={"error": msg}) from exc
+    return {"deleted": True, "incident_id": incident_id}
 
 
 __all__ = ["router"]

@@ -282,17 +282,25 @@ def get_incident(
         db.close()
 
 
-def list_incidents() -> List[Dict[str, Any]]:
+def list_incidents(
+    status: Optional[str] = None,
+    risk_level: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """
-    Return all incidents ordered newest first.
+    Return all incidents ordered newest first, optionally filtered by status or risk level.
     """
 
     db = SessionLocal()
 
     try:
+        query = db.query(IncidentModel)
+        if status:
+            query = query.filter(IncidentModel.status == status.upper().strip())
+        if risk_level:
+            query = query.filter(IncidentModel.risk_level == risk_level.upper().strip())
+
         incidents = (
-            db.query(IncidentModel)
-            .order_by(
+            query.order_by(
                 IncidentModel.created_at.desc(),
                 IncidentModel.id.desc(),
             )
@@ -471,11 +479,39 @@ def update_incident_status(
         db.close()
 
 
+def delete_incident(incident_id: str) -> None:
+    """Delete an incident and its lifecycle history by public incident ID."""
+    db = SessionLocal()
+    try:
+        incident = (
+            db.query(IncidentModel)
+            .filter(IncidentModel.incident_id == incident_id)
+            .first()
+        )
+        if incident is None:
+            raise IncidentNotFoundError(f"Incident '{incident_id}' not found.")
+
+        db.query(IncidentLifecycleModel).filter(
+            IncidentLifecycleModel.incident_id == incident_id
+        ).delete(synchronize_session=False)
+        db.delete(incident)
+        db.commit()
+    except IncidentNotFoundError:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
 __all__ = [
     "DuplicateIncidentError",
     "IncidentNotFoundError",
     "clear_incidents",
     "create_incident",
+    "delete_incident",
     "get_incident",
     "list_incidents",
     "update_incident_status",
