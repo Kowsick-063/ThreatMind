@@ -1,30 +1,22 @@
 ﻿import math
 import unittest
 
-from counterfactual.rollout import simulate_counterfactual
+from counterfactual.rollout import get_historical_sequence, simulate_counterfactual
 
 VALID_CATEGORIES = {"BENIGN", "Bot", "PortScan"}
 
-_DEFAULT_STATE = {
-    "flow_count": 120,
-    "packet_count": 520,
-    "total_packet_count": 520,
-    "total_byte_count": 12000,
-    "mean_flow_packets_per_sec": 2.1,
-    "mean_flow_bytes_per_sec": 120.0,
-    "syn_rate": 0.2,
-    "ack_rate": 0.4,
-    "rst_rate": 0.1,
-}
+_VALID_TIMESTAMP = 1499433815.0
 
 
 class RolloutMLAnnotationTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        history = get_historical_sequence(_VALID_TIMESTAMP)
         cls.sim = simulate_counterfactual(
-            initial_state=_DEFAULT_STATE,
+            initial_state=history[-1],
             intervention="BLOCK_SOURCE",
             horizon=12,
+            current_timestamp=_VALID_TIMESTAMP,
         )
         cls.baseline = cls.sim["baseline"]
         cls.counterfactual = cls.sim["counterfactual"]

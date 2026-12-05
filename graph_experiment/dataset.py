@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+from dbm import error
 import json
-from collections import Counter
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -75,25 +75,56 @@ def _iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
                 ) from error
 
 
-def _numeric(value: Any) -> float:
-    if isinstance(value, list):
-        return float(np.mean([float(item) for item in value])) if value else 0.0
+def _numeric(
+    value: Any,
+    *,
+    feature_name: str,
+    empty_list_as_zero: bool = False,
+) -> float:
     if value is None:
-        return 0.0
-    return float(value)
+        raise ValueError(f"Graph feature {feature_name!r} cannot be null.")
+    if isinstance(value, (list, tuple, np.ndarray)):
+        if len(value) == 0:
+            if empty_list_as_zero:
+                return 0.0
+            raise ValueError(f"Graph feature {feature_name!r} cannot be an empty list.")
+        try:
+            values = np.asarray(value, dtype=np.float64)
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"Graph feature {feature_name!r} must be numeric.") from error
+        if values.ndim != 1 or not np.isfinite(values).all():
+            raise ValueError(
+                f"Graph feature {feature_name!r} must contain finite scalar values."
+            )
+        return float(np.mean(np.sort(values)))
+    try:
+        numeric_value = float(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"Graph feature {feature_name!r} must be numeric.") from error
+    if not np.isfinite(numeric_value):
+        raise ValueError(f"Graph feature {feature_name!r} must be finite.")
+    return numeric_value
 
 
 def _snapshot_arrays(snapshot: dict[str, Any]):
-    nodes = sorted(snapshot.get("nodes", []), key=lambda node: str(node["ip"]))
+    nodes = sorted(snapshot["nodes"], key=lambda node: str(node["ip"]))
     node_ids = [str(node["ip"]) for node in nodes]
+    if len(node_ids) != len(set(node_ids)):
+        raise ValueError("Graph snapshot contains duplicate node identifiers.")
     node_index = {ip: index for index, ip in enumerate(node_ids)}
     node_values = np.asarray(
-        [[_numeric(node.get(name, 0.0)) for name in NODE_FEATURE_NAMES] for node in nodes],
+        [
+            [
+                _numeric(node[name], feature_name=f"node.{name}")
+                for name in NODE_FEATURE_NAMES
+            ]
+            for node in nodes
+        ],
         dtype=np.float32,
     ).reshape(-1, len(NODE_FEATURE_NAMES))
 
     edges = sorted(
-        snapshot.get("edges", []),
+        snapshot["edges"],
         key=lambda edge: (str(edge["source_ip"]), str(edge["destination_ip"])),
     )
     edge_index = []
@@ -104,7 +135,14 @@ def _snapshot_arrays(snapshot: dict[str, Any]):
         if source not in node_index or destination not in node_index:
             raise ValueError("Edge endpoint is absent from the snapshot node list.")
         edge_index.append([node_index[source], node_index[destination]])
-        edge_values.append([_numeric(edge.get(name, 0.0)) for name in EDGE_FEATURE_NAMES])
+        edge_values.append([
+            _numeric(
+                edge[name],
+                feature_name=f"edge.{name}",
+                empty_list_as_zero=name in {"source_port", "destination_port"},
+            )
+            for name in EDGE_FEATURE_NAMES
+        ])
 
     return (
         node_ids,
@@ -112,6 +150,91 @@ def _snapshot_arrays(snapshot: dict[str, Any]):
         np.asarray(edge_index, dtype=np.int64).reshape(-1, 2),
         np.asarray(edge_values, dtype=np.float32).reshape(-1, len(EDGE_FEATURE_NAMES)),
     )
+
+
+def validate_graph_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Validate the graph model's fixed node/edge/graph feature dimensions."""
+    try:
+        node_features = np.asarray(snapshot["node_features"], dtype=np.float32)
+        edge_index_numeric = np.asarray(snapshot["edge_index"], dtype=np.float64)
+        if not np.isfinite(edge_index_numeric).all() or np.any(
+            edge_index_numeric != np.floor(edge_index_numeric)
+        ):
+            raise ValueError("Graph edge_index must contain finite integer indices.")
+        edge_index = edge_index_numeric.astype(np.int64)
+        edge_features = np.asarray(snapshot["edge_features"], dtype=np.float32)
+        graph_features = np.asarray(snapshot["graph_features"], dtype=np.float32)
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError("Graph model snapshot has missing or non-numeric arrays.") from error
+
+    if node_features.ndim != 2 or node_features.shape[1] != len(NODE_FEATURE_NAMES):
+        raise ValueError(
+            f"Graph node features must have shape (N, {len(NODE_FEATURE_NAMES)}); "
+            f"got {node_features.shape}."
+        )
+    if edge_features.ndim != 2 or edge_features.shape[1] != len(EDGE_FEATURE_NAMES):
+        raise ValueError(
+            f"Graph edge features must have shape (E, {len(EDGE_FEATURE_NAMES)}); "
+            f"got {edge_features.shape}."
+        )
+    if edge_index.shape != (len(edge_features), 2):
+        raise ValueError(
+            f"Graph edge_index must have shape ({len(edge_features)}, 2); "
+            f"got {edge_index.shape}."
+        )
+    if graph_features.shape != (len(GRAPH_FEATURE_NAMES),):
+        raise ValueError(
+            f"Graph features must have shape ({len(GRAPH_FEATURE_NAMES)},); "
+            f"got {graph_features.shape}."
+        )
+    if not (
+        np.isfinite(node_features).all()
+        and np.isfinite(edge_features).all()
+        and np.isfinite(graph_features).all()
+    ):
+        raise ValueError("Graph model snapshot contains non-finite features.")
+    if (
+        np.any(node_features < 0)
+        or np.any(edge_features < 0)
+        or np.any(graph_features < 0)
+    ):
+        raise ValueError("Graph model snapshot contains values below its non-negative domains.")
+    if edge_index.size and (
+        np.any(edge_index < 0) or np.any(edge_index >= len(node_features))
+    ):
+        raise ValueError("Graph edge_index contains an out-of-range node index.")
+    if "timestamp" in snapshot:
+        try:
+            timestamp = float(snapshot["timestamp"])
+        except (TypeError, ValueError) as error:
+            raise ValueError("Graph snapshot timestamp must be finite.") from error
+        if not np.isfinite(timestamp):
+            raise ValueError("Graph snapshot timestamp must be finite.")
+    return {
+        **snapshot,
+        "node_features": node_features,
+        "edge_index": edge_index,
+        "edge_features": edge_features,
+        "graph_features": graph_features,
+    }
+
+
+def validate_graph_sequence(sequence: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if len(sequence) != SEQUENCE_LENGTH:
+        raise ValueError(
+            f"Graph sequence must contain exactly {SEQUENCE_LENGTH} snapshots; "
+            f"got {len(sequence)}."
+        )
+    validated = [validate_graph_snapshot(snapshot) for snapshot in sequence]
+    timestamps = np.asarray(
+        [float(snapshot["timestamp"]) for snapshot in validated],
+        dtype=np.float64,
+    )
+    if not np.isfinite(timestamps).all() or np.any(np.diff(timestamps) != WINDOW_SECONDS):
+        raise ValueError(
+            f"Graph sequence timestamps must be contiguous {WINDOW_SECONDS}-second windows."
+        )
+    return validated
 
 
 def _snapshot_boundaries() -> tuple[float, float, list[float]]:
@@ -181,7 +304,13 @@ def _append_sequence(target: dict[str, list[Any]], sequence: dict[str, Any]) -> 
         node_offset.append(node_offset[-1] + len(ids))
         edge_offset.append(edge_offset[-1] + len(edge_index))
         graph_features.append(
-            [_numeric(snapshot["graph_features"].get(name, 0.0)) for name in GRAPH_FEATURE_NAMES]
+            [
+                _numeric(
+                    snapshot["graph_features"][name],
+                    feature_name=f"graph.{name}",
+                )
+                for name in GRAPH_FEATURE_NAMES
+            ]
         )
         label = snapshot.get("attack_label")
         if label not in LABEL_TO_ID:
@@ -245,7 +374,7 @@ class GraphDataset:
     def snapshot(self, index: int) -> dict[str, np.ndarray | float | int]:
         node_start, node_end = self.arrays["snapshot__node_offsets"][index:index + 2]
         edge_start, edge_end = self.arrays["snapshot__edge_offsets"][index:index + 2]
-        return {
+        result = {
             "node_features": self.arrays["snapshot__node_features"][node_start:node_end],
             "edge_index": self.arrays["snapshot__edge_index"][edge_start:edge_end],
             "edge_features": self.arrays["snapshot__edge_features"][edge_start:edge_end],
@@ -254,14 +383,164 @@ class GraphDataset:
             "is_attack": int(self.arrays["snapshot__is_attack"][index]),
             "timestamp": float(self.arrays["snapshot__timestamps"][index]),
         }
+        return validate_graph_snapshot(result)
 
-    def sequence(self, split: str, index: int) -> list[dict[str, np.ndarray | float | int]]:
-        indices = self.arrays[f"{split}__sequence_indices"][index]
-        return [self.snapshot(int(snapshot_index)) for snapshot_index in indices]
+    def _validated_sequence_indices(
+        self,
+        split: str,
+        index: int,
+    ) -> np.ndarray:
+        if split not in {"train", "validation", "test"}:
+            raise ValueError(
+                f"Unknown graph dataset split: {split!r}."
+            )
 
-    def target(self, split: str, index: int) -> dict[str, np.ndarray | float | int]:
-        indices = self.arrays[f"{split}__sequence_indices"][index]
-        return self.snapshot(int(indices[-1]) + 1)
+        rows = self.arrays[f"{split}__sequence_indices"]
+
+        if not isinstance(index, (int, np.integer)):
+            raise ValueError(
+                "Graph sequence index must be an integer."
+            )
+
+        if index < 0 or index >= len(rows):
+            raise IndexError(
+                f"Graph sequence index {index} is out of range "
+                f"for split {split!r}."
+            )
+
+        indices = np.asarray(rows[index])
+
+        if indices.shape != (SEQUENCE_LENGTH,):
+            raise ValueError(
+                f"Graph sequence must contain exactly "
+                f"{SEQUENCE_LENGTH} snapshot indices."
+            )
+
+        if not np.issubdtype(indices.dtype, np.integer):
+            raise ValueError(
+                "Graph snapshot indices must be integers."
+            )
+
+        snapshot_count = len(
+            self.arrays["snapshot__timestamps"]
+        )
+
+        if np.any(indices < 0) or np.any(
+            indices >= snapshot_count
+        ):
+            raise ValueError(
+                "Graph sequence contains out-of-range "
+                "snapshot indices."
+            )
+
+        indices = indices.astype(np.int64)
+
+        if np.any(np.diff(indices) != 1):
+            raise ValueError(
+                "Graph sequence indices must be consecutive."
+            )
+
+        train_boundary = int(
+            round(snapshot_count * 0.70)
+        )
+
+        validation_boundary = int(
+            round(snapshot_count * 0.85)
+        )
+
+        if not (
+            0 < train_boundary
+            < validation_boundary
+            < snapshot_count
+        ):
+            raise ValueError(
+                "Invalid chronological partition boundaries."
+            )
+
+        partition_bounds = {
+            "train": (0, train_boundary),
+            "validation": (
+                train_boundary,
+                validation_boundary,
+            ),
+            "test": (
+                validation_boundary,
+                snapshot_count,
+            ),
+        }
+
+        lower_bound, upper_bound = partition_bounds[split]
+
+        start_index = int(indices[0])
+        target_index = int(indices[-1]) + 1
+
+        if target_index >= snapshot_count:
+            raise ValueError(
+                "Graph sequence has no available target snapshot."
+            )
+
+        if (
+            start_index < lower_bound
+            or target_index >= upper_bound
+        ):
+            raise ValueError(
+                f"Graph sequence or target crosses "
+                f"the chronological boundary of split {split!r}."
+            )
+
+        return indices
+
+    def sequence(
+        self,
+        split: str,
+        index: int,
+    ) -> list[dict[str, np.ndarray | float | int]]:
+        indices = self._validated_sequence_indices(
+            split, index
+        )
+
+        return validate_graph_sequence(
+            [
+                self.snapshot(int(snapshot_index))
+                for snapshot_index in indices
+            ]
+        )
+
+    def target(
+        self,
+        split: str,
+        index: int,
+    ) -> dict[str, np.ndarray | float | int]:
+        indices = self._validated_sequence_indices(
+            split, index
+        )
+
+        target_index = int(indices[-1]) + 1
+
+        snapshot_count = len(
+            self.arrays["snapshot__timestamps"]
+        )
+
+        if target_index >= snapshot_count:
+            raise ValueError(
+                "Graph sequence has no available target snapshot."
+            )
+
+        sequence = self.sequence(split, index)
+        target = self.snapshot(target_index)
+
+        if (
+            float(target["timestamp"])
+            - float(sequence[-1]["timestamp"])
+            != WINDOW_SECONDS
+        ):
+            raise ValueError(
+                "Graph sequence target is not "
+                "the next contiguous window."
+            )
+
+        return target
+
 
 
 def prepare_graph_dataset(
@@ -270,140 +549,567 @@ def prepare_graph_dataset(
     output_file: str | Path = DATASET_FILE,
     metadata_file: str | Path = METADATA_FILE,
 ) -> dict[str, Any]:
-    global SEQUENCE_FILE, SNAPSHOT_FILE
-    SEQUENCE_FILE = Path(sequence_file)
-    SNAPSHOT_FILE = Path(snapshot_file)
-    snapshots = list(_iter_jsonl(SNAPSHOT_FILE))
-    if not snapshots:
-        raise ValueError("No graph snapshots were found.")
-    timestamps = np.asarray(
-        [float(snapshot["timestamp"]) for snapshot in snapshots],
-        dtype=np.float64,
-    )
-    if np.any(np.diff(timestamps) <= 0):
-        raise ValueError("Graph snapshots are not strictly chronological.")
-    train_boundary_index = int(round(len(snapshots) * 0.70))
-    validation_boundary_index = int(round(len(snapshots) * 0.85))
+
+    sequence_path = Path(sequence_file)
+    snapshot_path = Path(snapshot_file)
+    output_path = Path(output_file)
+    metadata_path = Path(metadata_file)
+
+    # -------------------------------------------------
+    # 1. Stream and validate graph snapshots
+    # -------------------------------------------------
+
+    timestamp_values = []
 
     node_values = []
     node_ids = []
     node_offsets = [0]
+
     edge_indices = []
     edge_values = []
     edge_offsets = [0]
+
     graph_values = []
     labels = []
     is_attack = []
-    valid_snapshot_indices = []
-    invalid = 0
-    for snapshot_index, snapshot in enumerate(snapshots):
+
+    for snapshot_index, snapshot in enumerate(
+        _iter_jsonl(snapshot_path)
+    ):
+
         try:
-            ids, values, edge_index, values_edge = _snapshot_arrays(snapshot)
-            label = snapshot.get("attack_label")
-            if label not in LABEL_TO_ID:
-                raise ValueError(f"Unknown graph label: {label!r}")
-            graph_values.append(
-                [_numeric(snapshot["graph_features"].get(name, 0.0)) for name in GRAPH_FEATURE_NAMES]
+            timestamp = float(snapshot["timestamp"])
+
+        except (
+            KeyError,
+            TypeError,
+            ValueError,
+            OverflowError,
+        ) as error:
+            raise ValueError(
+                "Graph snapshot timestamps must be "
+                "numeric and present."
+            ) from error
+
+        if not np.isfinite(timestamp):
+            raise ValueError(
+                "Graph snapshot timestamps must be finite."
             )
+
+        if (
+            timestamp_values
+            and timestamp <= timestamp_values[-1]
+        ):
+            raise ValueError(
+                "Graph snapshots are not strictly chronological."
+            )
+
+        try:
+            ids, values, edge_index, values_edge = (
+                _snapshot_arrays(snapshot)
+            )
+
+            label = snapshot.get("attack_label")
+
+            if label not in LABEL_TO_ID:
+                raise ValueError(
+                    f"Unknown graph label: {label!r}"
+                )
+
+            graph_vector = np.asarray(
+                [
+                    _numeric(
+                        snapshot["graph_features"][name],
+                        feature_name=f"graph.{name}",
+                    )
+                    for name in GRAPH_FEATURE_NAMES
+                ],
+                dtype=np.float32,
+            )
+
+            validate_graph_snapshot({
+                "timestamp": timestamp,
+                "node_features": values,
+                "edge_index": edge_index,
+                "edge_features": values_edge,
+                "graph_features": graph_vector,
+            })
+
+            attack_flag = int(
+                snapshot.get(
+                    "is_attack",
+                    label != "BENIGN",
+                )
+            )
+
+            if attack_flag != int(label != "BENIGN"):
+                raise ValueError(
+                    "Graph attack flag does not match its label."
+                )
+
+            timestamp_values.append(timestamp)
+
             node_values.append(values)
             node_ids.extend(ids)
-            node_offsets.append(node_offsets[-1] + len(ids))
+
+            node_offsets.append(
+                node_offsets[-1] + len(ids)
+            )
+
             edge_indices.append(edge_index)
             edge_values.append(values_edge)
-            edge_offsets.append(edge_offsets[-1] + len(edge_index))
+
+            edge_offsets.append(
+                edge_offsets[-1] + len(edge_index)
+            )
+
+            graph_values.append(graph_vector)
             labels.append(LABEL_TO_ID[label])
-            is_attack.append(int(snapshot.get("is_attack", label != "BENIGN")))
-            valid_snapshot_indices.append(snapshot_index)
-        except (KeyError, TypeError, ValueError):
-            invalid += 1
+            is_attack.append(attack_flag)
 
-    if len(valid_snapshot_indices) != len(snapshots):
-        raise ValueError("Invalid snapshots cannot be omitted from chronological indexing.")
+        except (
+            KeyError,
+            TypeError,
+            ValueError,
+            OverflowError,
+        ) as error:
+            raise ValueError(
+                f"Invalid graph snapshot at index "
+                f"{snapshot_index}: {error}"
+            ) from error
 
-    sequence_indices = {"train": [], "validation": [], "test": []}
+    snapshot_count = len(timestamp_values)
+
+    if snapshot_count == 0:
+        raise ValueError(
+            "No graph snapshots were found."
+        )
+
+    timestamps = np.asarray(
+        timestamp_values,
+        dtype=np.float64,
+    )
+
+    # -------------------------------------------------
+    # 2. Chronological partition boundaries
+    # -------------------------------------------------
+
+    train_boundary_index = int(
+        round(snapshot_count * 0.70)
+    )
+
+    validation_boundary_index = int(
+        round(snapshot_count * 0.85)
+    )
+
+    if not (
+        0 < train_boundary_index
+        < validation_boundary_index
+        < snapshot_count
+    ):
+        raise ValueError(
+            "Insufficient graph snapshots for "
+            "chronological partitioning."
+        )
+
+    # -------------------------------------------------
+    # 3. Identify contiguous temporal blocks
+    # -------------------------------------------------
+
+    timestamp_differences = np.diff(timestamps)
+
+    boundaries = [
+        int(index)
+        for index in (
+            np.flatnonzero(
+                timestamp_differences != WINDOW_SECONDS
+            ) + 1
+        )
+    ]
+
+    block_ends = boundaries + [snapshot_count]
+
+    total_candidate_sequences = max(
+        0,
+        snapshot_count - SEQUENCE_LENGTH,
+    )
+
+    contiguous_candidate_sequences = sum(
+        max(
+            0,
+            end - start - SEQUENCE_LENGTH,
+        )
+        for start, end in zip(
+            [0] + boundaries,
+            block_ends,
+        )
+    )
+
+    discarded_temporal_gaps = (
+        total_candidate_sequences
+        - contiguous_candidate_sequences
+    )
+
+    # -------------------------------------------------
+    # 4. Generate history-target pairs
+    # -------------------------------------------------
+
+    sequence_indices = {
+        "train": [],
+        "validation": [],
+        "test": [],
+    }
+
     discarded_cross_boundary = 0
     block_start = 0
-    boundaries = list(np.flatnonzero(np.diff(timestamps) != WINDOW_SECONDS) + 1)
-    block_ends = boundaries + [len(snapshots)]
+
     for block_end in block_ends:
-        for start in range(block_start, block_end - SEQUENCE_LENGTH + 1):
+
+        for start in range(
+            block_start,
+            block_end - SEQUENCE_LENGTH,
+        ):
+
             end = start + SEQUENCE_LENGTH
+
             if end < train_boundary_index:
                 split = "train"
-            elif start >= train_boundary_index and end < validation_boundary_index:
+
+            elif (
+                start >= train_boundary_index
+                and end < validation_boundary_index
+            ):
                 split = "validation"
-            elif start >= validation_boundary_index and end < len(snapshots):
+
+            elif (
+                start >= validation_boundary_index
+                and end < snapshot_count
+            ):
                 split = "test"
+
             else:
                 discarded_cross_boundary += 1
                 continue
-            sequence_indices[split].append(np.arange(start, end, dtype=np.int64))
+
+            sequence_indices[split].append(
+                np.arange(
+                    start,
+                    end,
+                    dtype=np.int64,
+                )
+            )
+
         block_start = block_end
 
     finalized = {
-        name: np.asarray(values, dtype=np.int64).reshape(-1, SEQUENCE_LENGTH)
+        name: np.asarray(
+            values,
+            dtype=np.int64,
+        ).reshape(-1, SEQUENCE_LENGTH)
         for name, values in sequence_indices.items()
     }
-    output_path = Path(output_file)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    accepted_sequences = sum(
+        len(values)
+        for values in finalized.values()
+    )
+
+    # -------------------------------------------------
+    # 5. Verify sequence accounting
+    # -------------------------------------------------
+
+    if total_candidate_sequences != (
+        accepted_sequences
+        + discarded_temporal_gaps
+        + discarded_cross_boundary
+    ):
+        raise ValueError(
+            "Graph sequence accounting mismatch."
+        )
+
+    partition_bounds = {
+        "train": (
+            0,
+            train_boundary_index,
+        ),
+        "validation": (
+            train_boundary_index,
+            validation_boundary_index,
+        ),
+        "test": (
+            validation_boundary_index,
+            snapshot_count,
+        ),
+    }
+
+    for split_name, rows in finalized.items():
+
+        lower_bound, upper_bound = (
+            partition_bounds[split_name]
+        )
+
+        for indices in rows:
+
+            target_index = int(indices[-1]) + 1
+
+            if (
+                indices[0] < lower_bound
+                or target_index >= upper_bound
+            ):
+                raise ValueError(
+                    f"Generated sequence crosses "
+                    f"partition {split_name!r}."
+                )
+
+            complete_indices = np.append(
+                indices,
+                target_index,
+            )
+
+            complete_timestamps = timestamps[
+                complete_indices
+            ]
+
+            if np.any(
+                np.diff(complete_timestamps)
+                != WINDOW_SECONDS
+            ):
+                raise ValueError(
+                    f"Invalid generated sequence in "
+                    f"split {split_name!r}."
+                )
+
+    # -------------------------------------------------
+    # 6. Construct compact archive arrays
+    # -------------------------------------------------
+
     arrays = {
-        "sequence_count": np.asarray(sum(len(values) for values in finalized.values()), dtype=np.int64),
-        "snapshot__node_features": np.concatenate(node_values, axis=0).astype(np.float32),
-        "snapshot__node_ids": np.asarray(node_ids),
-        "snapshot__node_offsets": np.asarray(node_offsets, dtype=np.int64),
-        "snapshot__edge_index": np.concatenate(edge_indices, axis=0).astype(np.int64),
-        "snapshot__edge_features": np.concatenate(edge_values, axis=0).astype(np.float32),
-        "snapshot__edge_offsets": np.asarray(edge_offsets, dtype=np.int64),
-        "snapshot__graph_features": np.asarray(graph_values, dtype=np.float32),
-        "snapshot__labels": np.asarray(labels, dtype=np.int64),
-        "snapshot__is_attack": np.asarray(is_attack, dtype=np.int64),
+        "sequence_count": np.asarray(
+            accepted_sequences,
+            dtype=np.int64,
+        ),
+
+        "snapshot__node_features": np.concatenate(
+            node_values,
+            axis=0,
+        ).astype(np.float32, copy=False),
+
+        "snapshot__node_ids": np.asarray(
+            node_ids,
+            dtype=str,
+        ),
+
+        "snapshot__node_offsets": np.asarray(
+            node_offsets,
+            dtype=np.int64,
+        ),
+
+        "snapshot__edge_index": np.concatenate(
+            edge_indices,
+            axis=0,
+        ).astype(np.int64, copy=False),
+
+        "snapshot__edge_features": np.concatenate(
+            edge_values,
+            axis=0,
+        ).astype(np.float32, copy=False),
+
+        "snapshot__edge_offsets": np.asarray(
+            edge_offsets,
+            dtype=np.int64,
+        ),
+
+        "snapshot__graph_features": np.asarray(
+            graph_values,
+            dtype=np.float32,
+        ),
+
+        "snapshot__labels": np.asarray(
+            labels,
+            dtype=np.int64,
+        ),
+
+        "snapshot__is_attack": np.asarray(
+            is_attack,
+            dtype=np.int64,
+        ),
+
         "snapshot__timestamps": timestamps,
     }
+
     for name, values in finalized.items():
         arrays[f"{name}__sequence_indices"] = values
-    np.savez_compressed(output_path, **arrays)
+
+    # Release intermediate collections.
+    del node_values
+    del node_ids
+    del edge_indices
+    del edge_values
+    del graph_values
+    del timestamp_values
+    del sequence_indices
+
+    # -------------------------------------------------
+    # 7. Construct metadata
+    # -------------------------------------------------
 
     metadata = {
-        "source_sequence_file": str(sequence_file),
-        "source_snapshot_file": str(snapshot_file),
-        "output_file": str(output_file),
+        "source_sequence_file": str(sequence_path),
+        "source_sequence_file_used": False,
+
+        "source_snapshot_file": str(snapshot_path),
+        "source_snapshot_file_used": True,
+
+        "output_file": str(output_path),
+
         "sequence_length": SEQUENCE_LENGTH,
         "window_seconds": WINDOW_SECONDS,
+
         "node_feature_names": NODE_FEATURE_NAMES,
         "edge_feature_names": EDGE_FEATURE_NAMES,
         "graph_feature_names": GRAPH_FEATURE_NAMES,
+
         "label_names": LABEL_NAMES,
         "label_encoding": LABEL_TO_ID,
+
         "representation": {
-            "snapshots": "each graph snapshot stored once in chronological order",
-            "sequence_indices": "fixed [sequence, 60] indices into snapshot arrays",
-            "node_features": "flattened snapshot arrays with node_offsets[snapshot+1]",
-            "node_ids": "flattened in the same order as snapshot node_features",
+            "snapshots": (
+                "each graph snapshot stored once "
+                "in chronological order"
+            ),
+
+            "sequence_indices": (
+                "fixed [sequence, 60] indices "
+                "into snapshot arrays"
+            ),
+
+            "node_features": (
+                "flattened snapshot arrays "
+                "with node_offsets[snapshot+1]"
+            ),
+
+            "node_ids": (
+                "flattened in the same order "
+                "as snapshot node_features"
+            ),
+
             "edge_index": (
                 "directed (E, 2) rows; each row is "
-                "[source_node_index, destination_node_index] and aligns with "
-                "the edge_features row at the same index"
+                "[source_node_index, destination_node_index] "
+                "and aligns with the edge_features row "
+                "at the same index"
             ),
-            "edge_features": "flattened snapshot arrays with edge_offsets[snapshot+1]",
-            "variable_graph_sizes": "ragged flattened snapshot arrays; no padding",
-            "multi_value_edge_attributes": "numeric mean of sorted values; empty values become 0",
+
+            "edge_features": (
+                "flattened snapshot arrays "
+                "with edge_offsets[snapshot+1]"
+            ),
+
+            "variable_graph_sizes": (
+                "ragged flattened snapshot arrays; "
+                "no padding"
+            ),
+
+            "multi_value_edge_attributes": (
+                "numeric mean of sorted values; "
+                "empty source/destination port lists "
+                "encode a non-applicable port as 0; "
+                "missing and null features are rejected"
+            ),
         },
+
         "preprocessing": {
             "normalization": "none",
             "scaler_fit": "none",
             "feature_order_preserved": True,
+            "snapshot_loading": "streaming_jsonl",
         },
+
         "chronological_split": {
-            "method": "snapshot boundaries with non-overlapping complete sequences",
-            "train_boundary_timestamp": float(timestamps[train_boundary_index]),
-            "validation_boundary_timestamp": float(timestamps[validation_boundary_index]),
-            "train_sequences": len(finalized["train"]),
-            "validation_sequences": len(finalized["validation"]),
-            "test_sequences": len(finalized["test"]),
-            "discarded_cross_boundary": discarded_cross_boundary,
+            "method": (
+                "Chronological 70/15/15 snapshot partitions "
+                "with overlapping sliding histories within "
+                "each partition and no cross-partition "
+                "history or target."
+            ),
+
+            "train_boundary_timestamp": float(
+                timestamps[train_boundary_index]
+            ),
+
+            "validation_boundary_timestamp": float(
+                timestamps[validation_boundary_index]
+            ),
+
+            "train_sequences": len(
+                finalized["train"]
+            ),
+
+            "validation_sequences": len(
+                finalized["validation"]
+            ),
+
+            "test_sequences": len(
+                finalized["test"]
+            ),
+
+            "discarded_cross_boundary": (
+                discarded_cross_boundary
+            ),
         },
-        "source_snapshot_count": len(snapshots),
-        "invalid_sequences": invalid,
+
+        "source_snapshot_count": snapshot_count,
+
+        "sequence_validation": {
+            "total_candidates": (
+                total_candidate_sequences
+            ),
+
+            "accepted_sequences": accepted_sequences,
+
+            "discarded_temporal_gaps": (
+                discarded_temporal_gaps
+            ),
+
+            "discarded_cross_boundary": (
+                discarded_cross_boundary
+            ),
+
+            "temporal_discontinuities": len(
+                boundaries
+            ),
+
+            "contiguous_blocks": len(block_ends),
+
+            "history_and_target_validated": True,
+            "sequence_accounting_verified": True,
+        },
+
+        "invalid_sequences": 0,
     }
-    Path(metadata_file).write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+
+    # -------------------------------------------------
+    # 8. Write dataset and metadata
+    # -------------------------------------------------
+
+    output_path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    metadata_path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    np.savez_compressed(
+        output_path,
+        **arrays,
+    )
+
+    metadata_path.write_text(
+        json.dumps(metadata, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
     return metadata

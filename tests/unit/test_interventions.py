@@ -6,6 +6,7 @@ from counterfactual.interventions import (
     build_intervention,
 )
 from counterfactual.rollout import simulate_counterfactual
+from counterfactual.rollout import get_historical_sequence
 from counterfactual.state_transformer import apply_intervention
 
 
@@ -69,20 +70,13 @@ class InterventionRegistryTest(unittest.TestCase):
         self.assertLess(transformed["ack_rate"], baseline["ack_rate"])
 
     def test_counterfactual_rollout_returns_risk_evaluations(self):
+        timestamp = 1499433815.0
+        history = get_historical_sequence(timestamp)
         simulation = simulate_counterfactual(
-            initial_state={
-                "flow_count": 120,
-                "packet_count": 520,
-                "total_packet_count": 520,
-                "total_byte_count": 12000,
-                "mean_flow_packets_per_sec": 2.1,
-                "mean_flow_bytes_per_sec": 120.0,
-                "syn_rate": 0.2,
-                "ack_rate": 0.4,
-                "rst_rate": 0.1,
-            },
+            initial_state=history[-1],
             intervention="BLOCK_SOURCE",
             horizon=3,
+            current_timestamp=timestamp,
         )
 
         self.assertEqual(len(simulation["baseline"]), 3)

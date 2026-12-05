@@ -7,6 +7,10 @@ from models.world_model.create_sequences import (
     SEQUENCE_FILE,
     SEQUENCE_LENGTH,
 )
+from models.world_model.feature_schema import (
+    validate_state_values,
+    validate_timestamps,
+)
 
 
 DELTA_SEQUENCE_FILE = Path(
@@ -47,8 +51,20 @@ def create_delta_sequences() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.nda
         raise ValueError(
             f"Unexpected target shape: {y.shape}; expected {(len(X), len(FEATURES))}."
         )
-    if not np.isfinite(X).all() or not np.isfinite(y).all():
-        raise ValueError("Source sequences contain non-finite values.")
+    validate_state_values(X, context="delta source histories")
+    validate_state_values(y, context="delta source targets")
+    current_timestamps = validate_timestamps(
+        current_timestamps,
+        context="delta source timestamps",
+        expected_length=len(X),
+    )
+    target_timestamps = validate_timestamps(
+        target_timestamps,
+        context="delta source target timestamps",
+        expected_length=len(X),
+    )
+    if np.any(target_timestamps - current_timestamps != 5.0):
+        raise ValueError("Delta targets must be the next contiguous five-second state.")
 
     current_states = X[:, -1, :]
     delta_y = y - current_states

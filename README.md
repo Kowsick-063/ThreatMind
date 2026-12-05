@@ -343,7 +343,63 @@ unique_destination_hosts
 TCP_flag_patterns
 ```
 
-The exact feature set will evolve during model development based on dataset characteristics and experimental evaluation.
+The LSTM world models use a fixed, ordered 26-feature network-state contract
+defined in `models/world_model/feature_schema.py`. The order is part of the
+checkpoint format; callers must not reorder features or substitute similarly
+named CIC-IDS2017 baseline features.
+
+| # | Feature | Meaning and unit |
+|---:|---|---|
+| 1 | `flow_count` | Bidirectional endpoint flows observed in the window (flows). |
+| 2 | `packet_count` | IPv4 packets observed in the window (packets). |
+| 3 | `byte_count` | Captured frame lengths summed from packets (bytes). |
+| 4 | `unique_sources` | Distinct first-seen source endpoints for bidirectional flows (addresses). |
+| 5 | `unique_destinations` | Distinct first-seen destination endpoints for bidirectional flows (addresses). |
+| 6 | `unique_ports` | Distinct non-null source and destination ports (ports). |
+| 7–11 | `syn_count`, `ack_count`, `rst_count`, `fin_count`, `psh_count` | Distinct TCP flag masks per flow containing each flag (flow flag masks). |
+| 12 | `mean_flow_duration` | Mean first-to-last packet duration within each window (seconds). |
+| 13 | `mean_packets_per_flow` | Mean packets per bidirectional flow (packets/flow). |
+| 14 | `mean_bytes_per_flow` | Mean captured bytes per bidirectional flow (bytes/flow). |
+| 15 | `packets_per_second` | Packet count divided by the fixed five-second window (packets/second). |
+| 16 | `bytes_per_second` | Captured byte count divided by the fixed five-second window (bytes/second). |
+| 17–18 | `mean_ttl`, `std_ttl` | Mean and population standard deviation of IPv4 TTL (hops). |
+| 19–20 | `mean_tcp_window`, `std_tcp_window` | Mean and population standard deviation of TCP window size (bytes). |
+| 21–22 | `mean_payload_size`, `std_payload_size` | Mean and population standard deviation of observed payload bytes. |
+| 23 | `fragment_count` | IPv4 packets with fragmentation flags or a non-zero fragment offset (packets). |
+| 24–26 | `mean_iat`, `std_iat`, `max_iat` | Mean, population standard deviation, and maximum observed packet inter-arrival time (seconds). |
+
+Non-TCP packets explicitly contribute zero TCP-window bytes; payload bytes are
+measured only for TCP and UDP, with other protocols contributing zero. The first
+processed packet in a capture has an inter-arrival time of zero. Missing,
+null, non-finite, or out-of-domain required values are rejected rather than
+silently replaced. Model histories require 60 ordered states at exact
+five-second intervals; ingestion does not synthesize idle windows to bridge
+unobserved gaps.
+
+Offline PCAP extraction and live ingestion share normalized packet validation
+and flow-to-state aggregation. `preprocessing/temporal/build_states_from_pcap.py`
+uses the packet-feature-complete DPKT path; the legacy
+`preprocessing/temporal/temporal_flow_builder.py` does not provide the required
+packet-level statistics and is not suitable for producing model-ready states.
+The CIC-IDS2017 flow-derived baseline pipeline has separate feature definitions
+and is not interchangeable with this 26-feature schema.
+
+Model inputs are scaled only at the model boundary. Forecast outputs are
+inverse-transformed into raw feature space, projected onto documented
+non-negative and physical bounds, and then scaled again if used as recursive
+model input. Any projection is included in trajectory uncertainty metadata.
+This keeps representation boundaries explicit; it does not establish
+scientific validity of a forecast or counterfactual.
+
+Graph snapshots use a separate 17-node, 11-edge, and 10-graph-feature
+representation. Edges remain directed from source to destination. Existing
+multi-valued edge attributes are averaged in sorted order; an empty port list
+represents a non-applicable port as zero, while missing or null graph features
+are rejected. Graph training targets must be the next contiguous five-second
+snapshot. A read-only check found three stored sequence targets that cross a
+timestamp gap (two train, one test); `GraphDataset.target` rejects them. The
+ignored graph archive has not been regenerated as part of this change, so
+rebuild it from validated snapshots before graph training or evaluation.
 
 ---
 

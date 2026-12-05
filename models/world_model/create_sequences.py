@@ -1,43 +1,18 @@
-from pathlib import Path
-
 import numpy as np
 import pandas as pd
 
 from backend.artifacts import get_artifact_path
+from models.world_model.feature_schema import (
+    FEATURE_NAMES,
+    SEQUENCE_LENGTH,
+    WINDOW_SECONDS,
+    validate_state_values,
+    validate_timestamps,
+)
 
 INPUT_FILE = get_artifact_path("data/processed/threatmind_friday_labeled_states.csv")
 SEQUENCE_FILE = get_artifact_path("data/processed/lstm_world_model_sequences.npz")
-SEQUENCE_LENGTH = 60
-WINDOW_SECONDS = 5
-
-FEATURES = [
-    "flow_count",
-    "packet_count",
-    "byte_count",
-    "unique_sources",
-    "unique_destinations",
-    "unique_ports",
-    "syn_count",
-    "ack_count",
-    "rst_count",
-    "fin_count",
-    "psh_count",
-    "mean_flow_duration",
-    "mean_packets_per_flow",
-    "mean_bytes_per_flow",
-    "packets_per_second",
-    "bytes_per_second",
-    "mean_ttl",
-    "std_ttl",
-    "mean_tcp_window",
-    "std_tcp_window",
-    "mean_payload_size",
-    "std_payload_size",
-    "fragment_count",
-    "mean_iat",
-    "std_iat",
-    "max_iat",
-]
+FEATURES = list(FEATURE_NAMES)
 
 
 def load_states() -> pd.DataFrame:
@@ -59,7 +34,12 @@ def load_states() -> pd.DataFrame:
             f"Missing required columns: {missing_columns}"
         )
 
-    data = data.sort_values("timestamp").reset_index(drop=True)
+    timestamps = validate_timestamps(
+        pd.to_numeric(data["timestamp"], errors="raise").to_numpy(dtype=np.float64),
+        context="historical state timestamps",
+    )
+    data = data.reset_index(drop=True)
+    data["timestamp"] = timestamps
     data[FEATURES] = data[FEATURES].apply(
         pd.to_numeric,
         errors="raise",
@@ -67,6 +47,10 @@ def load_states() -> pd.DataFrame:
 
     if data[FEATURES].isna().any().any():
         raise ValueError("State features contain missing values.")
+    validate_state_values(
+        data[FEATURES].to_numpy(dtype=np.float64),
+        context="historical network states",
+    )
 
     return data
 
@@ -76,8 +60,14 @@ def build_sequences(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
     """Build X(t-59:t), Y(t+1) only inside contiguous five-second runs."""
 
-    values = data[FEATURES].to_numpy(dtype=np.float32)
-    timestamps = data["timestamp"].to_numpy(dtype=np.float64)
+    values = validate_state_values(
+        data[FEATURES].to_numpy(dtype=np.float32),
+        context="sequence-builder network states",
+    ).astype(np.float32)
+    timestamps = validate_timestamps(
+        data["timestamp"].to_numpy(dtype=np.float64),
+        context="sequence-builder timestamps",
+    )
     transitions = np.diff(timestamps)
 
     sequence_values = []

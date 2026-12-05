@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 from counterfactual.comparator import compare_all_interventions, compare_interventions
 
@@ -106,6 +107,34 @@ class CounterfactualComparatorTest(unittest.TestCase):
 
         self.assertEqual(len(results), 3)
         self.assertTrue(all("summary" in row for row in results))
+
+    def test_timestamp_can_supply_history_when_initial_state_is_omitted(self):
+        simulation_result = {
+            "baseline": [{"risk": 0.5}],
+            "counterfactual": [{"risk": 0.4}],
+        }
+        with (
+            patch(
+                "counterfactual.comparator.simulate_counterfactual",
+                return_value=simulation_result,
+            ) as simulate,
+            patch(
+                "counterfactual.comparator.simulate_graph_counterfactual",
+                return_value={"graph_available": False},
+            ),
+        ):
+            result = compare_interventions(
+                initial_state=None,
+                intervention_types=["BLOCK_PORT"],
+                current_timestamp=1499431310.0,
+            )
+
+        self.assertEqual(len(result), 1)
+        self.assertIsNone(simulate.call_args.kwargs["initial_state"])
+        self.assertEqual(
+            simulate.call_args.kwargs["current_timestamp"],
+            1499431310.0,
+        )
 
 
 if __name__ == "__main__":

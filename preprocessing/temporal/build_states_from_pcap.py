@@ -1,7 +1,7 @@
 import csv
 from pathlib import Path
 
-from preprocessing.ingestion.temporal_flow_builder import (
+from preprocessing.ingestion.dpkt_temporal_flow_builder import (
     build_temporal_flows,
 )
 from preprocessing.temporal.network_state_builder import (

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from pathlib import Path
-
 import joblib
 import numpy as np
 import torch
@@ -12,6 +10,7 @@ from graph_experiment.dataset import (
     GRAPH_FEATURE_NAMES,
     LABEL_NAMES,
     NODE_FEATURE_NAMES,
+    validate_graph_sequence,
 )
 from graph_experiment.temporal_gnn import TemporalGNNWorldModel
 
@@ -25,6 +24,17 @@ SCALER_FILE = get_artifact_path("data/processed/graphs/temporal_gnn_scaler.jobli
 def load_model():
     require_artifact("temporal_gnn_checkpoint")
     checkpoint = torch.load(CHECKPOINT_FILE, map_location="cpu", weights_only=True)
+    expected_dimensions = {
+        "node_dim": len(NODE_FEATURE_NAMES),
+        "edge_dim": len(EDGE_FEATURE_NAMES),
+        "graph_dim": len(GRAPH_FEATURE_NAMES),
+    }
+    for name, expected in expected_dimensions.items():
+        if checkpoint.get(name) != expected:
+            raise ValueError(
+                f"Temporal GNN checkpoint {name} must be {expected}; "
+                f"found {checkpoint.get(name)!r}."
+            )
     model = TemporalGNNWorldModel(
         node_dim=checkpoint["node_dim"],
         edge_dim=checkpoint["edge_dim"],
@@ -40,6 +50,17 @@ def load_model():
 
 
 def _prepare_sequence(sequence, scalers):
+    sequence = validate_graph_sequence(sequence)
+    for name, expected in (
+        ("node", len(NODE_FEATURE_NAMES)),
+        ("edge", len(EDGE_FEATURE_NAMES)),
+        ("graph", len(GRAPH_FEATURE_NAMES)),
+    ):
+        scaler = scalers.get(name)
+        if getattr(scaler, "n_features_in_", None) != expected:
+            raise ValueError(
+                f"Temporal GNN {name} scaler must accept {expected} features."
+            )
     return [
         {
             **snapshot,
@@ -66,6 +87,12 @@ def predict_next_graph(sequence, model=None, scalers=None):
     graph_features = scalers["graph"].inverse_transform(
         outputs["graph_features"].numpy().reshape(1, -1)
     )[0]
+    if (
+        graph_features.shape != (len(GRAPH_FEATURE_NAMES),)
+        or not np.isfinite(graph_features).all()
+        or np.any(graph_features < 0)
+    ):
+        raise ValueError("Temporal GNN produced invalid graph feature values.")
     attack_probability = float(torch.sigmoid(outputs["attack_logit"]).item())
     category_probabilities = torch.softmax(outputs["category_logits"], dim=0).numpy()
     category_index = int(category_probabilities.argmax())

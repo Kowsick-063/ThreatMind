@@ -1,5 +1,3 @@
-from pathlib import Path
-
 import joblib
 import numpy as np
 import torch
@@ -12,6 +10,10 @@ from backend.artifacts import (
 )
 from models.world_model.create_sequences import FEATURES, SEQUENCE_LENGTH
 from models.world_model.delta_lstm import DeltaLSTMWorldModel
+from models.world_model.feature_schema import (
+    project_forecast_state,
+    validate_state_values,
+)
 
 
 MODEL_FILE = get_artifact_path("models/world_model/delta_lstm_world_model.pt")
@@ -41,6 +43,11 @@ def load_model():
                 f"Artifact 'delta_lstm_world_model' has incompatible {key}: "
                 f"expected {value!r}, found {checkpoint.get(key)!r}."
             )
+    if checkpoint.get("feature_names") != FEATURES:
+        raise ArtifactCompatibilityError(
+            "Artifact 'delta_lstm_world_model' feature order does not match "
+            "the canonical state schema."
+        )
     require_feature_count(
         "delta_lstm_world_model",
         checkpoint.get("input_size"),
@@ -63,7 +70,8 @@ def recursive_delta_rollout(
     model=None,
     state_scaler=None,
     delta_scaler=None,
-) -> np.ndarray:
+    return_adjustments: bool = False,
+) -> np.ndarray | tuple[np.ndarray, list[tuple[str, ...]]]:
     if horizon < 1 or horizon > HORIZON:
         raise ValueError(f"horizon must be between 1 and {HORIZON}.")
 
@@ -76,8 +84,10 @@ def recursive_delta_rollout(
             f"Expected sequences with shape (N, {SEQUENCE_LENGTH}, "
             f"{len(FEATURES)}), got {sequence.shape}."
         )
-    if not np.isfinite(sequence).all():
-        raise ValueError("Initial sequences contain non-finite values.")
+    sequence = validate_state_values(
+        sequence,
+        context="delta rollout input history",
+    ).astype(np.float32)
 
     if model is None:
         model = load_model()
@@ -100,6 +110,7 @@ def recursive_delta_rollout(
 
     current_sequence = sequence.copy()
     predictions = []
+    adjustments_by_horizon: list[tuple[str, ...]] = []
 
     with torch.no_grad():
         for _ in range(horizon):
@@ -108,9 +119,17 @@ def recursive_delta_rollout(
                 current_sequence.reshape(-1, shape[-1])
             ).reshape(shape).astype(np.float32)
             scaled_delta = model(torch.from_numpy(scaled_history)).numpy()
+            if scaled_delta.shape != (shape[0], len(FEATURES)) or not np.isfinite(scaled_delta).all():
+                raise ValueError("Delta model produced an invalid scaled state delta.")
             delta = delta_scaler.inverse_transform(scaled_delta).astype(np.float32)
-            next_state = current_sequence[:, -1, :] + delta
+            if delta.shape != (shape[0], len(FEATURES)) or not np.isfinite(delta).all():
+                raise ValueError("Delta scaler produced an invalid raw state delta.")
+            next_state, adjustments = project_forecast_state(
+                current_sequence[:, -1, :] + delta
+            )
+            next_state = next_state.astype(np.float32)
             predictions.append(next_state)
+            adjustments_by_horizon.append(adjustments)
             current_sequence = np.concatenate(
                 [current_sequence[:, 1:, :], next_state[:, None, :]],
                 axis=1,
@@ -119,6 +138,8 @@ def recursive_delta_rollout(
     result = np.stack(predictions, axis=1)
     if not np.isfinite(result).all():
         raise FloatingPointError("Delta rollout produced non-finite states.")
+    if return_adjustments:
+        return result, adjustments_by_horizon
     return result
 
 

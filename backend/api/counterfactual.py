@@ -19,19 +19,6 @@ from explainability.counterfactual_explanation import explain_counterfactual
 
 router = APIRouter(prefix="/api/counterfactual", tags=["Counterfactual"])
 
-_DEFAULT_STATE: dict[str, float] = {
-    "flow_count": 120,
-    "packet_count": 520,
-    "total_packet_count": 520,
-    "total_byte_count": 12000,
-    "mean_flow_packets_per_sec": 2.1,
-    "mean_flow_bytes_per_sec": 120.0,
-    "syn_rate": 0.2,
-    "ack_rate": 0.4,
-    "rst_rate": 0.1,
-}
-
-
 @router.get("/interventions")
 def get_interventions():
     return {
@@ -55,10 +42,8 @@ def simulate(request: CounterfactualRequest):
             request.intervention.type,
             request.intervention.target,
         )
-        state = request.state or dict(_DEFAULT_STATE)
-
         simulation = simulate_counterfactual(
-            initial_state=state,
+            initial_state=request.state,
             intervention=intervention,
             horizon=request.horizon,
             current_timestamp=request.current_timestamp,
@@ -167,7 +152,7 @@ def graph_simulate(request: CounterfactualRequest):
 
 @router.post("/compare")
 def compare_all(request: CounterfactualRequest):
-    state = request.state or dict(_DEFAULT_STATE)
+    state = request.state
     try:
         results = compare_interventions(
             initial_state=state,

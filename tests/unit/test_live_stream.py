@@ -16,35 +16,107 @@ from counterfactual.rollout import get_historical_sequence
 from preprocessing.ingestion.live_stream import LiveStreamManager, LiveWindowAggregator
 
 
-def test_live_window_aggregator_bridges_short_gaps():
-    agg = LiveWindowAggregator(window_seconds=5)
-    t0 = 1796100000.0
-    assert agg.add_packet({
-        "timestamp": t0 + 1.0,
+def _packet(timestamp: float, *, source_port: int = 50000, destination_port: int = 80) -> dict:
+    return {
+        "timestamp": timestamp,
         "source_ip": "192.168.10.10",
         "destination_ip": "192.168.10.50",
         "protocol": 6,
-        "source_port": 50000,
-        "destination_port": 80,
+        "source_port": source_port,
+        "destination_port": destination_port,
         "packet_length": 120,
         "tcp_flags": 2,
-    }) == []
+        "ttl": 64,
+        "tcp_window_size": 8192,
+        "payload_size": 64,
+        "ip_fragmented": 0,
+    }
 
-    # Jump forward 15 seconds (3 windows): closes t0 and emits idle windows t0+5, t0+10
-    closed = agg.add_packet({
-        "timestamp": t0 + 16.0,
+
+def test_live_window_aggregator_does_not_invent_idle_states():
+    agg = LiveWindowAggregator(window_seconds=5)
+    t0 = 1796100000.0
+    assert agg.add_packet(_packet(t0 + 1.0)) == []
+
+    closed = agg.add_packet(_packet(t0 + 16.0))
+    assert [w[0] for w in closed] == [t0]
+    assert len(closed[0][1]) == 1
+    flushed = agg.flush_until()
+    assert [w[0] for w in flushed] == [t0 + 15.0]
+    assert len(flushed[0][1]) == 1
+
+
+def test_live_packet_aggregator_rejects_out_of_order_packets():
+    agg = LiveWindowAggregator(window_seconds=5)
+    agg.add_packet(_packet(1796100002.0))
+    with pytest.raises(ValueError, match="out of order"):
+        agg.add_packet(_packet(1796100001.0))
+
+
+def test_packet_schema_rejects_payload_for_other_ip_protocols():
+    agg = LiveWindowAggregator()
+    packet = _packet(1796100000.0)
+    packet.update(
+        protocol=1,
+        tcp_flags=None,
+        tcp_window_size=0,
+        payload_size=1,
+    )
+
+    with pytest.raises(ValueError, match="non-TCP/UDP"):
+        agg.add_packet(packet)
+
+    assert agg.current_window is None
+
+
+def test_invalid_flow_batch_does_not_partially_mutate_live_aggregator():
+    manager = LiveStreamManager(buffer_capacity=10)
+    packet_feature = {
+        "packet_length": 120,
+        "ttl": 64,
+        "tcp_window_size": 8192,
+        "payload_size": 64,
+        "ip_fragmented": 0,
+        "iat": 0.0,
+    }
+    valid_flow = {
+        "timestamp": 1796100000.0,
         "source_ip": "192.168.10.10",
         "destination_ip": "192.168.10.50",
         "protocol": 6,
         "source_port": 50000,
         "destination_port": 80,
-        "packet_length": 120,
-        "tcp_flags": 16,
-    })
-    assert [w[0] for w in closed] == [t0, t0 + 5.0, t0 + 10.0]
-    assert len(closed[0][1]) == 1
-    assert closed[1][1] == []
-    assert closed[2][1] == []
+        "packets": 1,
+        "bytes": 120,
+        "duration": 0.0,
+        "tcp_flags": [2],
+        "packet_features": [packet_feature],
+    }
+    invalid_flow = {
+        **valid_flow,
+        "timestamp": 1796100001.0,
+        "bytes": 121,
+    }
+
+    with pytest.raises(ValueError, match="bytes must equal"):
+        manager.ingest_batch(
+            flows=[valid_flow, invalid_flow],
+            flush=True,
+            persist_db=False,
+        )
+
+    assert manager.aggregator.current_window is None
+    assert manager.aggregator._flows == {}
+    assert manager.status()["windows_buffered"] == 0
+
+    fractional_protocol = {**valid_flow, "protocol": 6.5}
+    with pytest.raises(ValueError, match="protocol must be an integer"):
+        manager.ingest_batch(
+            flows=[fractional_protocol],
+            flush=True,
+            persist_db=False,
+        )
+    assert manager.aggregator.current_window is None
 
 
 def test_live_stream_manager_feeds_rollout_graph_and_soc(monkeypatch: pytest.MonkeyPatch):
@@ -60,14 +132,10 @@ def test_live_stream_manager_feeds_rollout_graph_and_soc(monkeypatch: pytest.Mon
     # Push 10 windows first (< 60) -> sequence lookup must fail explicitly
     packets_initial = [
         {
-            "timestamp": t0 + i * 5.0 + 1.0,
+            **_packet(t0 + i * 5.0 + 1.0, source_port=52000 + i),
             "source_ip": "192.168.10.15",
             "destination_ip": "192.168.10.50",
-            "protocol": 6,
-            "source_port": 52000 + i,
-            "destination_port": 80,
             "packet_length": 180,
-            "tcp_flags": 2,
         }
         for i in range(10)
     ]
@@ -81,14 +149,14 @@ def test_live_stream_manager_feeds_rollout_graph_and_soc(monkeypatch: pytest.Mon
     # Push windows 10..61 (total 62 contiguous windows)
     packets_more = [
         {
-            "timestamp": t0 + i * 5.0 + 1.0,
+            **_packet(
+                t0 + i * 5.0 + 1.0,
+                source_port=52000 + i,
+                destination_port=80 + (i % 70),
+            ),
             "source_ip": "192.168.10.15",
             "destination_ip": "192.168.10.50",
-            "protocol": 6,
-            "source_port": 52000 + i,
-            "destination_port": 80 + (i % 70),
             "packet_length": 240,
-            "tcp_flags": 2,
         }
         for i in range(10, 62)
     ]
@@ -150,10 +218,23 @@ def test_stream_api_endpoints_and_validation(monkeypatch: pytest.MonkeyPatch):
                         timestamp=1796100500.0,
                         source_ip="203.0.113.10",
                         destination_ip="192.168.10.5",
+                        protocol=6,
                         destination_port=22,
                         packets=20,
                         bytes=2400,
+                        duration=0.19,
                         tcp_flags=[2, 16],
+                        packet_features=[
+                            stream_api.PacketFeatureInput(
+                                packet_length=120,
+                                ttl=64,
+                                tcp_window_size=8192,
+                                payload_size=64,
+                                ip_fragmented=0,
+                                iat=0.01,
+                            )
+                            for _ in range(20)
+                        ],
                     )
                 ],
                 flush=True,

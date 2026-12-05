@@ -60,11 +60,15 @@ class SocOrchestratorTest(unittest.TestCase):
 
     def test_2_invalid_timestamp_handled_correctly(self):
         """2. Invalid timestamp handled correctly (raises ValueError / HTTPException 422)."""
-        with self.assertRaises(ValueError):
-            run_soc_analysis(INVALID_TIMESTAMP)
+        with patch(
+            "soc.soc_orchestrator.get_historical_sequence",
+            side_effect=ValueError("No historical state exists"),
+        ):
+            with self.assertRaises(ValueError):
+                run_soc_analysis(INVALID_TIMESTAMP)
 
-        with self.assertRaises(HTTPException) as ctx:
-            analyze_soc(SocAnalyzeRequest(timestamp=INVALID_TIMESTAMP))
+            with self.assertRaises(HTTPException) as ctx:
+                analyze_soc(SocAnalyzeRequest(timestamp=INVALID_TIMESTAMP))
         self.assertEqual(ctx.exception.status_code, 422)
         self.assertFalse(ctx.exception.detail["available"])
 

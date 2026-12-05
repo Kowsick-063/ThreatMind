@@ -21,6 +21,10 @@ from mitre.technique_mapper import map_network_behavior_to_techniques
 from models.world_model.attack_category_estimation import AttackCategoryEstimator
 from models.world_model.attack_probability_model import AttackProbabilityModel
 from models.world_model.create_sequences import FEATURES
+from models.world_model.feature_schema import (
+    feature_vector_from_mapping,
+    validate_state_values,
+)
 
 
 SUPPORTED_ESTIMATOR_CLASSES = ["BENIGN", "Bot", "PortScan"]
@@ -32,10 +36,11 @@ def detect_ddos_pattern(state: dict[str, float]) -> bool:
     Uses conditions aligned with MITRE T1498 (packets_per_second > 1000)
     and heavy volumetric flow/packet/byte signatures.
     """
-    pps = float(state.get("packets_per_second", 0.0))
-    packet_count = float(state.get("packet_count", 0.0))
-    syn_count = float(state.get("syn_count", 0.0))
-    byte_count = float(state.get("byte_count", 0.0))
+    values = feature_vector_from_mapping(state, context="DDoS classifier state")
+    pps = float(values[FEATURES.index("packets_per_second")])
+    packet_count = float(values[FEATURES.index("packet_count")])
+    syn_count = float(values[FEATURES.index("syn_count")])
+    byte_count = float(values[FEATURES.index("byte_count")])
 
     if pps > 1000.0:
         return True
@@ -89,11 +94,21 @@ def fuse_trajectory_step(
     dict matching the ThreatMind H1-H12 trajectory point schema.
     """
     uncertainties: list[str] = []
+    scaled_state = validate_state_values(
+        raw_lstm_state_scaled,
+        context="classifier model-space state",
+        enforce_domains=False,
+    )
+    if scaled_state.shape != (len(FEATURES),):
+        raise ValueError(
+            f"Classifier input must have shape ({len(FEATURES)},); "
+            f"got {scaled_state.shape}."
+        )
 
     # ------------------------------------------------------------------
     # 1. Attack probability: raw model -> logit -> horizon Platt calibrator
     # ------------------------------------------------------------------
-    row = raw_lstm_state_scaled.reshape(1, -1)
+    row = scaled_state.reshape(1, -1)
     raw_prob = float(probability_model.predict_probability(row)[0])
     raw_prob = min(max(raw_prob, 0.0), 1.0)
 

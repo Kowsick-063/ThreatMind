@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from counterfactual.interventions import SUPPORTED_INTERVENTIONS, build_intervention
+from counterfactual.interventions import build_intervention
 from counterfactual.rollout import simulate_counterfactual
 from counterfactual.graph_simulator import simulate_graph_counterfactual
 
@@ -176,7 +176,10 @@ def compare_interventions(
     current_timestamp: float | int | str | None = None,
 ) -> list[dict[str, Any]] | dict[str, Any]:
     """Direct trajectory comparison or legacy simulation-backed comparison."""
-    if initial_state is not None and intervention_types is not None:
+    if (
+        intervention_types is not None
+        and (initial_state is not None or current_timestamp is not None)
+    ):
         results = []
         for name in intervention_types:
             intervention = build_intervention(name)

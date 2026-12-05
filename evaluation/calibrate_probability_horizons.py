@@ -1,6 +1,6 @@
 import hashlib
 from pathlib import Path
-
+from models.world_model.probability_utils import safe_logit
 import joblib
 import numpy as np
 import pandas as pd
@@ -75,9 +75,6 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def safe_logit(probabilities):
-    clipped = np.clip(probabilities, 1e-6, 1.0 - 1e-6)
-    return np.log(clipped / (1.0 - clipped))
 
 
 def calibrated_probability(calibrator, probabilities):

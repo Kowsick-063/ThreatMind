@@ -6,7 +6,7 @@ import asyncio
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from preprocessing.ingestion.live_stream import (
     list_network_interfaces,
@@ -64,36 +64,51 @@ class PacketInput(BaseModel):
     timestamp: float | None = Field(default=None, description="Unix timestamp in seconds (defaults to current time).")
     source_ip: str = Field(..., min_length=1, examples=["192.168.10.15"])
     destination_ip: str = Field(..., min_length=1, examples=["192.168.10.50"])
-    protocol: int = Field(default=6, examples=[6])
+    protocol: int = Field(..., ge=0, le=255, examples=[6])
     source_port: int | None = Field(default=None, examples=[51422])
     destination_port: int | None = Field(default=None, examples=[80])
-    packet_length: int = Field(default=64, ge=0, examples=[128])
-    tcp_flags: int | None = Field(default=None, examples=[2])
-    ttl: int = Field(default=64, ge=0, examples=[64])
-    tcp_window_size: int = Field(default=8192, ge=0, examples=[8192])
-    payload_size: int = Field(default=0, ge=0, examples=[64])
-    ip_fragmented: int = Field(default=0, ge=0, le=1, examples=[0])
+    packet_length: int = Field(..., ge=1, examples=[128])
+    tcp_flags: int | None = Field(..., examples=[2])
+    ttl: int = Field(..., ge=0, le=255, examples=[64])
+    tcp_window_size: int = Field(..., ge=0, le=65535, examples=[8192])
+    payload_size: int = Field(..., ge=0, le=65535, examples=[64])
+    ip_fragmented: int = Field(..., ge=0, le=1, examples=[0])
     iat: float | None = Field(default=None, ge=0.0)
 
 
-class FlowInput(BaseModel):
-    """Normalized flow payload for HTTP live ingestion."""
+class PacketFeatureInput(BaseModel):
+    """Observed packet-level values required to derive the 26-feature state."""
 
-    timestamp: float | None = Field(default=None, description="Unix timestamp in seconds (defaults to current time).")
+    packet_length: int = Field(..., ge=1)
+    ttl: int = Field(..., ge=0, le=255)
+    tcp_window_size: int = Field(..., ge=0, le=65535)
+    payload_size: int = Field(..., ge=0, le=65535)
+    ip_fragmented: int = Field(..., ge=0, le=1)
+    iat: float = Field(..., ge=0.0)
+
+
+class FlowInput(BaseModel):
+    """Pre-aggregated flow plus packet-level observations for that flow."""
+
+    timestamp: float = Field(..., description="Start timestamp of this window-local flow.")
     source_ip: str = Field(..., min_length=1, examples=["192.168.10.15"])
     destination_ip: str = Field(..., min_length=1, examples=["192.168.10.50"])
-    protocol: int = Field(default=6, examples=[6])
+    protocol: int = Field(..., ge=0, le=255, examples=[6])
     source_port: int | None = Field(default=None, examples=[51422])
     destination_port: int | None = Field(default=None, examples=[80])
-    packets: int = Field(default=1, ge=1, examples=[10])
-    bytes: int = Field(default=64, ge=0, examples=[1200])
-    duration: float = Field(default=0.0, ge=0.0, examples=[0.25])
-    tcp_flags: list[int] | int | str | None = Field(default=None, examples=[[2, 16]])
-    ttl: int = Field(default=64, ge=0, examples=[64])
-    tcp_window_size: int = Field(default=8192, ge=0, examples=[8192])
-    payload_size: int = Field(default=0, ge=0, examples=[64])
-    ip_fragmented: int = Field(default=0, ge=0, le=1, examples=[0])
-    iat: float = Field(default=0.0, ge=0.0, examples=[0.01])
+    packets: int = Field(..., ge=1, examples=[10])
+    bytes: int = Field(..., ge=1, examples=[1200])
+    duration: float = Field(..., ge=0.0, le=5.0, examples=[0.25])
+    tcp_flags: list[int] | int | str | None = Field(..., examples=[[2, 16]])
+    packet_features: list[PacketFeatureInput] = Field(...)
+
+    @model_validator(mode="after")
+    def validate_packet_feature_totals(self) -> "FlowInput":
+        if len(self.packet_features) != self.packets:
+            raise ValueError("packet_features must contain one entry per packet.")
+        if sum(item.packet_length for item in self.packet_features) != self.bytes:
+            raise ValueError("bytes must equal the sum of packet_features.packet_length.")
+        return self
 
 
 class StreamIngestRequest(BaseModel):
@@ -105,6 +120,12 @@ class StreamIngestRequest(BaseModel):
         default=False,
         description="If true, immediately close and emit the active 5-second window after ingesting.",
     )
+
+    @model_validator(mode="after")
+    def validate_input_mode(self) -> "StreamIngestRequest":
+        if self.packets and self.flows:
+            raise ValueError("Submit packets and pre-aggregated flows in separate requests.")
+        return self
 
 
 @router.get("/status")
@@ -164,15 +185,16 @@ def ingest_stream_batch(request: StreamIngestRequest) -> dict[str, Any]:
     flows: list[dict[str, Any]] = []
     for flow in request.flows:
         item = flow.model_dump()
-        if item.get("timestamp") is None:
-            item["timestamp"] = now_ts
         flows.append(item)
 
-    return live_stream_manager.ingest_batch(
-        packets=packets,
-        flows=flows,
-        flush=request.flush,
-    )
+    try:
+        return live_stream_manager.ingest_batch(
+            packets=packets,
+            flows=flows,
+            flush=request.flush,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail={"error": str(exc)}) from exc
 
 
 @router.post("/flush")

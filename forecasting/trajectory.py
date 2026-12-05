@@ -10,7 +10,6 @@ Produces structured H1–H12 attack trajectories by fusing:
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import joblib
@@ -27,6 +26,11 @@ from forecasting.trajectory_explanation import generate_trajectory_explanation
 from forecasting.trajectory_fusion import fuse_trajectory_step
 from models.world_model.create_sequences import FEATURES, SEQUENCE_LENGTH
 from models.world_model.delta_rollout import load_model as load_delta_model, recursive_delta_rollout
+from models.world_model.feature_schema import (
+    feature_vector_from_mapping,
+    project_forecast_state,
+    validate_state_sequence,
+)
 from models.world_model.rollout import load_model as load_lstm_model
 
 
@@ -83,27 +87,57 @@ def generate_attack_trajectory(
         # Strictly avoids silent fallback to repeated states.
         seq_array = get_historical_sequence(current_timestamp, sequence_length=SEQUENCE_LENGTH)
     else:
-        seq_array = np.asarray(historical_sequence, dtype=np.float32)
+        if (
+            isinstance(historical_sequence, list)
+            and historical_sequence
+            and isinstance(historical_sequence[0], dict)
+        ):
+            seq_array = np.asarray(
+                [
+                    feature_vector_from_mapping(
+                        row,
+                        context=f"forecast history row {index}",
+                    )
+                    for index, row in enumerate(historical_sequence)
+                ],
+                dtype=np.float32,
+            )
+        else:
+            seq_array = np.asarray(historical_sequence, dtype=np.float32)
         if seq_array.ndim == 3 and seq_array.shape[0] == 1:
             seq_array = seq_array[0]
-        if seq_array.shape != (SEQUENCE_LENGTH, len(FEATURES)):
-            raise ValueError(
-                f"historical_sequence must have shape ({SEQUENCE_LENGTH}, {len(FEATURES)}), "
-                f"got {seq_array.shape}."
-            )
-        if not np.all(np.isfinite(seq_array)):
-            raise ValueError("historical_sequence contains non-finite values.")
+        seq_array = validate_state_sequence(
+            seq_array,
+            context="forecast history",
+        ).astype(np.float32)
 
     # ------------------------------------------------------------------
     # 2. Coerce current state
     # ------------------------------------------------------------------
     if current_state is not None:
         if isinstance(current_state, dict):
-            state_dict = {f: float(current_state.get(f, 0.0)) for f in FEATURES}
+            current_state_values = feature_vector_from_mapping(
+                current_state,
+                context="forecast current_state",
+            )
         elif isinstance(current_state, np.ndarray):
-            state_dict = {f: float(val) for f, val in zip(FEATURES, current_state.tolist())}
+            current_state_values = np.asarray(current_state, dtype=np.float64)
+            if current_state_values.shape != (len(FEATURES),):
+                raise ValueError(
+                    f"current_state array must have shape ({len(FEATURES)},); "
+                    f"got {current_state_values.shape}."
+                )
+            current_state_values = feature_vector_from_mapping(
+                dict(zip(FEATURES, current_state_values.tolist())),
+                context="forecast current_state",
+            )
         else:
             raise TypeError(f"Unsupported current_state format: {type(current_state)!r}")
+        seq_array[-1] = current_state_values.astype(np.float32)
+        state_dict = {
+            feature: float(current_state_values[index])
+            for index, feature in enumerate(FEATURES)
+        }
     else:
         state_dict = {
             f: float(seq_array[-1, i]) for i, f in enumerate(FEATURES)
@@ -122,22 +156,14 @@ def generate_attack_trajectory(
     )
     probability_model, category_estimator, calibrators = _load_annotation_models()
 
-    delta_available = True
-    delta_error: str | None = None
-    delta_model = None
-    delta_scaler = None
-    try:
-        delta_model = load_delta_model()
-        require_artifact("delta_world_model_scaler")
-        delta_scaler = joblib.load(_DELTA_SCALER_PATH)
-        require_feature_count(
-            "delta_world_model_scaler",
-            getattr(delta_scaler, "n_features_in_", None),
-            len(FEATURES),
-        )
-    except Exception as exc:  # pragma: no cover
-        delta_available = False
-        delta_error = str(exc)
+    delta_model = load_delta_model()
+    require_artifact("delta_world_model_scaler")
+    delta_scaler = joblib.load(_DELTA_SCALER_PATH)
+    require_feature_count(
+        "delta_world_model_scaler",
+        getattr(delta_scaler, "n_features_in_", None),
+        len(FEATURES),
+    )
 
     # ------------------------------------------------------------------
     # 4. Production LSTM rollout (Primary absolute state world model)
@@ -147,18 +173,28 @@ def generate_attack_trajectory(
 
     production_scaled_states: list[np.ndarray] = []
     production_real_states: list[dict[str, float]] = []
+    production_domain_adjustments: list[tuple[str, ...]] = []
 
     with torch.no_grad():
         for _ in range(horizon):
-            next_scaled = lstm_model(seq_tensor)  # (1, 26)
+            predicted_scaled = lstm_model(seq_tensor)
+            if predicted_scaled.shape != (1, len(FEATURES)) or not torch.isfinite(predicted_scaled).all():
+                raise ValueError("Absolute world model produced an invalid scaled state.")
+            predicted_real = scaler.inverse_transform(predicted_scaled.numpy())
+            projected_real, adjustments = project_forecast_state(predicted_real[0])
+            projected_real = projected_real.astype(np.float32)
+            next_scaled = torch.from_numpy(
+                scaler.transform(projected_real.reshape(1, -1)).astype(np.float32)
+            )
             seq_tensor = torch.cat(
                 [seq_tensor[:, 1:, :], next_scaled.unsqueeze(1)],
                 dim=1,
             )
             scaled_state = next_scaled.numpy()[0]
-            real_state = scaler.inverse_transform(scaled_state.reshape(1, -1))[0]
+            real_state = projected_real
 
             production_scaled_states.append(scaled_state)
+            production_domain_adjustments.append(adjustments)
             production_real_states.append(
                 {f: float(real_state[i]) for i, f in enumerate(FEATURES)}
             )
@@ -166,19 +202,16 @@ def generate_attack_trajectory(
     # ------------------------------------------------------------------
     # 5. Delta-LSTM rollout (Secondary change signal)
     # ------------------------------------------------------------------
-    delta_rollout_states: np.ndarray | None = None
-    if delta_available:
-        try:
-            delta_rollout_states = recursive_delta_rollout(
-                initial_sequences=seq_array,
-                horizon=horizon,
-                model=delta_model,
-                state_scaler=scaler,
-                delta_scaler=delta_scaler,
-            )  # (1, horizon, 26)
-        except Exception as exc:  # pragma: no cover
-            delta_available = False
-            delta_error = str(exc)
+    delta_rollout_states, delta_domain_adjustments = recursive_delta_rollout(
+        initial_sequences=seq_array,
+        horizon=horizon,
+        model=delta_model,
+        state_scaler=scaler,
+        delta_scaler=delta_scaler,
+        return_adjustments=True,
+    )
+    if delta_rollout_states is None:
+        raise ValueError("Delta-LSTM rollout did not produce forecast states.")
 
     # ------------------------------------------------------------------
     # 6. Fuse horizons H1..H12
@@ -200,7 +233,7 @@ def generate_attack_trajectory(
         prod_real = production_real_states[step - 1]
 
         # Extract delta signals
-        if delta_available and delta_rollout_states is not None:
+        if delta_rollout_states is not None:
             if step == 1:
                 delta_change_arr = delta_rollout_states[0, 0] - seq_array[-1]
             else:
@@ -229,9 +262,19 @@ def generate_attack_trajectory(
             probability_model=probability_model,
             calibrator=calibrators[step],
             category_estimator=category_estimator,
-            delta_available=delta_available,
-            delta_error=delta_error,
+            delta_available=True,
+            delta_error=None,
         )
+        projection_adjustments = {
+            "absolute_lstm": list(production_domain_adjustments[step - 1]),
+            "delta_lstm": list(delta_domain_adjustments[step - 1]),
+        }
+        if any(projection_adjustments.values()):
+            point["domain_adjustments"] = projection_adjustments
+            point["uncertainties"].append(
+                "raw_feature_domain_projection: continuous model estimates were "
+                "bounded to valid raw-state domains"
+            )
         trajectory_points.append(point)
 
     # ------------------------------------------------------------------
@@ -282,6 +325,11 @@ def generate_attack_trajectory(
         trajectory_summary=trajectory_summary,
         current_timestamp=current_timestamp,
     )
+    uncertainties = list(explanation["uncertainties"])
+    for point in trajectory_points:
+        for uncertainty in point["uncertainties"]:
+            if uncertainty not in uncertainties:
+                uncertainties.append(uncertainty)
 
     return {
         "current_timestamp": current_timestamp,
@@ -290,7 +338,7 @@ def generate_attack_trajectory(
         "trajectory_summary": trajectory_summary,
         "mitre_evidence": explanation["mitre_evidence"],
         "explanation": explanation,
-        "uncertainties": explanation["uncertainties"],
+        "uncertainties": uncertainties,
     }
 
 

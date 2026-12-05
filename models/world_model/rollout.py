@@ -21,6 +21,11 @@ from models.world_model.create_sequences import (
 )
 from models.world_model.lstm_world_model import LSTMWorldModel
 from models.world_model.train_lstm import chronological_split
+from models.world_model.feature_schema import (
+    project_forecast_state,
+    validate_state_values,
+    validate_timestamps,
+)
 
 
 MODEL_FILE = get_artifact_path("models/world_model/lstm_world_model.pt")
@@ -47,6 +52,30 @@ def load_test_sequences():
             "Artifact 'world_model_training_sequences' has incompatible "
             f"input shape: expected (N, {expected_shape[0]}, "
             f"{expected_shape[1]}), found {sequences.shape}."
+        )
+    sequences = validate_state_values(
+        sequences,
+        context="world-model sequence archive",
+    ).astype(np.float32)
+    if archive["y"].shape != (len(sequences), len(FEATURES)):
+        raise ArtifactCompatibilityError(
+        "World-model sequence archive target shape does not match the canonical schema."
+        )
+    validate_state_values(archive["y"], context="world-model sequence targets")
+    current_timestamps = validate_timestamps(
+        archive["current_timestamps"],
+        context="world-model sequence timestamps",
+    )
+    target_timestamps = validate_timestamps(
+        archive["target_timestamps"],
+        context="world-model target timestamps",
+        expected_length=len(current_timestamps),
+    )
+    if len(current_timestamps) != len(sequences) or np.any(
+        target_timestamps - current_timestamps != WINDOW_SECONDS
+    ):
+        raise ArtifactCompatibilityError(
+        "World-model sequence timestamps do not identify contiguous one-step targets."
         )
     split_data = chronological_split(
         sequences,
@@ -78,6 +107,11 @@ def load_model():
                 f"Artifact 'lstm_world_model' has incompatible {key}: "
                 f"expected {value!r}, found {actual!r}."
             )
+    if checkpoint.get("feature_names") != FEATURES:
+        raise ArtifactCompatibilityError(
+            "Artifact 'lstm_world_model' feature order does not match "
+            "the canonical state schema."
+        )
     require_feature_count(
         "lstm_world_model",
         checkpoint.get("input_size"),
@@ -134,7 +168,10 @@ def collect_actual_future_states(test, eligible, timestamp_index):
 
 
 def recursive_rollout(test, eligible, model, scaler):
-    initial_states = test[0][eligible]
+    initial_states = validate_state_values(
+        test[0][eligible],
+        context="absolute rollout history",
+    ).astype(np.float32)
     scaled_sequences = scaler.transform(
         initial_states.reshape(-1, initial_states.shape[-1])
     ).reshape(initial_states.shape).astype(np.float32)
@@ -144,10 +181,15 @@ def recursive_rollout(test, eligible, model, scaler):
 
     with torch.no_grad():
         for _ in range(HORIZON):
-            next_state = model(sequence)
-            predictions.append(next_state.numpy())
+            predicted_scaled = model(sequence)
+            predicted_raw = scaler.inverse_transform(predicted_scaled.numpy())
+            projected_raw, _ = project_forecast_state(predicted_raw)
+            feedback_scaled = torch.from_numpy(
+                scaler.transform(projected_raw).astype(np.float32)
+            )
+            predictions.append(feedback_scaled.numpy())
             sequence = torch.cat(
-                [sequence[:, 1:, :], next_state.unsqueeze(1)],
+                [sequence[:, 1:, :], feedback_scaled.unsqueeze(1)],
                 dim=1,
             )
 

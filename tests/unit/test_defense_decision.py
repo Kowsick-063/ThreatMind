@@ -18,6 +18,7 @@ Verifies:
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 from fastapi import HTTPException
 
@@ -237,8 +238,12 @@ class DefenseDecisionEngineTest(unittest.TestCase):
 
     def test_12_api_decision_recommend_invalid_timestamp(self):
         """12. /api/decision/recommend raises 422 for invalid timestamp."""
-        with self.assertRaises(HTTPException) as ctx:
-            recommend_defense(DecisionRecommendRequest(timestamp=999999999.0))
+        with patch(
+            "forecasting.trajectory.get_historical_sequence",
+            side_effect=ValueError("No historical state exists"),
+        ):
+            with self.assertRaises(HTTPException) as ctx:
+                recommend_defense(DecisionRecommendRequest(timestamp=999999999.0))
         self.assertEqual(ctx.exception.status_code, 422)
 
 

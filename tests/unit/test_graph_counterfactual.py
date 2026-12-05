@@ -17,6 +17,7 @@ from counterfactual.graph_simulator import (
 from counterfactual.interventions import build_intervention
 from counterfactual.comparator import compare_interventions
 from counterfactual.defense_planner import rank_interventions
+from models.world_model.create_sequences import FEATURES
 
 
 class GraphCounterfactualVerificationTest(unittest.TestCase):
@@ -103,17 +104,26 @@ class GraphCounterfactualVerificationTest(unittest.TestCase):
 
     def test_8_counterfactual_planner_expected_structure(self):
         """8. Confirm existing counterfactual planner still returns its expected structure."""
-        state = {
-            "flow_count": 120,
-            "packet_count": 520,
-            "total_packet_count": 520,
-            "total_byte_count": 12000,
-            "mean_flow_packets_per_sec": 2.1,
-            "mean_flow_bytes_per_sec": 120.0,
-            "syn_rate": 0.2,
-            "ack_rate": 0.4,
-            "rst_rate": 0.1,
-        }
+        state = {feature: 0.0 for feature in FEATURES}
+        state.update({
+            "flow_count": 120.0,
+            "packet_count": 520.0,
+            "byte_count": 12000.0,
+            "unique_sources": 3.0,
+            "unique_destinations": 4.0,
+            "unique_ports": 5.0,
+            "syn_count": 2.0,
+            "ack_count": 4.0,
+            "rst_count": 1.0,
+            "mean_flow_duration": 2.1,
+            "mean_packets_per_flow": 4.3,
+            "mean_bytes_per_flow": 100.0,
+            "packets_per_second": 104.0,
+            "bytes_per_second": 2400.0,
+            "mean_ttl": 64.0,
+            "mean_tcp_window": 8192.0,
+            "mean_payload_size": 64.0,
+        })
         results = compare_interventions(
             initial_state=state,
             intervention_types=["NO_ACTION", "BLOCK_SOURCE", "BLOCK_PORT"],

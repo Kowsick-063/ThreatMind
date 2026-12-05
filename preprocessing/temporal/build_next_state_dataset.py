@@ -2,6 +2,12 @@ from pathlib import Path
 
 import pandas as pd
 
+from models.world_model.feature_schema import (
+    FEATURE_NAMES,
+    WINDOW_SECONDS,
+    validate_state_values,
+    validate_timestamps,
+)
 
 INPUT_FILE = Path(
     "data/processed/"
@@ -13,36 +19,7 @@ OUTPUT_FILE = Path(
     "threatmind_next_state_dataset.csv"
 )
 
-WINDOW_SECONDS = 5
-
-FEATURES = [
-    "flow_count",
-    "packet_count",
-    "byte_count",
-    "unique_sources",
-    "unique_destinations",
-    "unique_ports",
-    "syn_count",
-    "ack_count",
-    "rst_count",
-    "fin_count",
-    "psh_count",
-    "mean_flow_duration",
-    "mean_packets_per_flow",
-    "mean_bytes_per_flow",
-    "packets_per_second",
-    "bytes_per_second",
-    "mean_ttl",
-    "std_ttl",
-    "mean_tcp_window",
-    "std_tcp_window",
-    "mean_payload_size",
-    "std_payload_size",
-    "fragment_count",
-    "mean_iat",
-    "std_iat",
-    "max_iat",
-]
+FEATURES = list(FEATURE_NAMES)
 
 TARGET_LABELS = [
     "BENIGN",
@@ -80,15 +57,16 @@ def build_next_state_dataset() -> tuple[pd.DataFrame, int, int, int]:
             f"Missing required columns: {missing_columns}"
         )
 
-    timestamps = pd.to_numeric(
-        df["timestamp"],
-        errors="raise",
+    timestamps = validate_timestamps(
+        pd.to_numeric(df["timestamp"], errors="raise").to_numpy(dtype=float),
+        context="next-state input timestamps",
     )
-
-    if not timestamps.is_monotonic_increasing:
-        raise ValueError(
-            "Input timestamps are not chronological."
-        )
+    df["timestamp"] = timestamps
+    df[FEATURES] = df[FEATURES].apply(pd.to_numeric, errors="raise")
+    validate_state_values(
+        df[FEATURES].to_numpy(),
+        context="next-state input states",
+    )
 
     current = df.iloc[:-1].reset_index(drop=True)
     target = df.iloc[1:].reset_index(drop=True)

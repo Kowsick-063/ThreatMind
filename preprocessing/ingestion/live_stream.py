@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from datetime import datetime, timezone
+import ipaddress
 import logging
 import math
 from pathlib import Path
@@ -34,15 +35,20 @@ from backend.models import NetworkSession, NetworkState
 from counterfactual.graph_interventions import GraphSnapshotData
 from graph.graph_builder import build_graph_snapshot
 from graph_experiment.dataset import (
-    EDGE_FEATURE_NAMES,
     GRAPH_FEATURE_NAMES,
     LABEL_TO_ID,
-    NODE_FEATURE_NAMES,
     _numeric,
     _snapshot_arrays,
 )
 from models.world_model.create_sequences import FEATURES, SEQUENCE_LENGTH, WINDOW_SECONDS
+from models.world_model.feature_schema import (
+    feature_vector_from_mapping,
+    validate_state_sequence,
+    validate_state_values,
+    validate_timestamps,
+)
 from preprocessing.ingestion.dpkt_temporal_flow_builder import create_flow_key
+from preprocessing.temporal.packet_schema import validate_packet_record
 from preprocessing.temporal.network_state_builder import calculate_network_state
 
 logger = logging.getLogger(__name__)
@@ -51,7 +57,12 @@ _GRAPH_SNAPSHOT_KEY = "_graph_snapshot"
 
 
 def _snap_window_start(timestamp: float, window_seconds: int = WINDOW_SECONDS) -> float:
-    return float(math.floor(float(timestamp) / window_seconds) * window_seconds)
+    if window_seconds <= 0:
+        raise ValueError("window_seconds must be positive.")
+    value = float(timestamp)
+    if not math.isfinite(value):
+        raise ValueError("Window timestamp must be finite.")
+    return float(math.floor(value / window_seconds) * window_seconds)
 
 
 def _snapshot_to_data(
@@ -62,7 +73,7 @@ def _snapshot_to_data(
     node_ids, node_values, edge_index, edge_values = _snapshot_arrays(snapshot_dict)
     raw_gf = snapshot_dict.get("graph_features", {})
     graph_features = np.asarray(
-        [_numeric(raw_gf.get(name, 0.0)) for name in GRAPH_FEATURE_NAMES],
+        [_numeric(raw_gf[name], feature_name=f"graph.{name}") for name in GRAPH_FEATURE_NAMES],
         dtype=np.float32,
     )
     attack_label = snapshot_dict.get("attack_label")
@@ -157,18 +168,67 @@ class LiveWindowAggregator:
 
     def __init__(self, window_seconds: int = WINDOW_SECONDS) -> None:
         self.window_seconds = int(window_seconds)
-        self._lock = threading.Lock()
+        if self.window_seconds <= 0:
+            raise ValueError("window_seconds must be positive.")
+        self._lock = threading.RLock()
         self.current_window: float | None = None
         self._flows: dict[Any, dict[str, Any]] = {}
         self._previous_packet_ts: float | None = None
+        self._input_mode: str | None = None
         self.total_packets = 0
         self.total_flows = 0
+
+    def validate_packet_batch(self, packets: list[dict[str, Any]]) -> None:
+        """Validate a whole packet batch before mutating live aggregation state."""
+        with self._lock:
+            if self._input_mode == "flow":
+                raise ValueError("A live stream cannot mix packet and pre-aggregated flow inputs.")
+            previous = self._previous_packet_ts
+            current_window = self.current_window
+            for index, packet in enumerate(packets):
+                try:
+                    timestamp = float(packet["timestamp"])
+                except (KeyError, TypeError, ValueError) as error:
+                    raise ValueError(f"Packet {index} has an invalid timestamp.") from error
+                if not math.isfinite(timestamp) or timestamp < 0:
+                    raise ValueError(f"Packet {index} timestamp must be finite and non-negative.")
+                if previous is not None and timestamp < previous:
+                    raise ValueError(
+                        f"Packet {index} timestamp {timestamp} is out of order after {previous}."
+                    )
+                expected_iat = 0.0 if previous is None else timestamp - previous
+                validate_packet_record(
+                    packet,
+                    expected_iat=expected_iat,
+                    context=f"packet {index}",
+                )
+                window = _snap_window_start(timestamp, self.window_seconds)
+                if current_window is not None and window < current_window:
+                    raise ValueError(
+                        f"Packet {index} belongs to earlier window {window}; "
+                        f"current window is {current_window}."
+                    )
+                previous = timestamp
+                current_window = window
+
+    def validate_flow_batch(self, flows: list[dict[str, Any]]) -> None:
+        """Validate all flows against a disposable copy before changing live state."""
+        with self._lock:
+            probe = LiveWindowAggregator(window_seconds=self.window_seconds)
+            probe.current_window = self.current_window
+            probe._flows = {
+                key: dict(flow) for key, flow in self._flows.items()
+            }
+            probe._input_mode = self._input_mode
+            for flow in flows:
+                probe.add_flow(flow)
 
     def reset(self) -> None:
         with self._lock:
             self.current_window = None
             self._flows = {}
             self._previous_packet_ts = None
+            self._input_mode = None
             self.total_packets = 0
             self.total_flows = 0
 
@@ -186,38 +246,40 @@ class LiveWindowAggregator:
     def add_packet(self, packet: dict[str, Any]) -> list[tuple[float, list[dict[str, Any]]]]:
         """Add one normalized packet record and return any newly closed windows."""
         closed: list[tuple[float, list[dict[str, Any]]]] = []
-        ts = float(packet["timestamp"])
-        win = _snap_window_start(ts, self.window_seconds)
-
         with self._lock:
+            if self._input_mode == "flow":
+                raise ValueError("A live stream cannot mix packet and pre-aggregated flow inputs.")
+            try:
+                ts = float(packet["timestamp"])
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError("Packet timestamp must be finite and non-negative.") from error
+            if not math.isfinite(ts) or ts < 0:
+                raise ValueError("Packet timestamp must be finite and non-negative.")
+            if self._previous_packet_ts is not None and ts < self._previous_packet_ts:
+                raise ValueError(
+                    f"Packet timestamp {ts} is out of order after {self._previous_packet_ts}."
+                )
+            expected_iat = (
+                0.0
+                if self._previous_packet_ts is None
+                else ts - self._previous_packet_ts
+            )
+            pkt_record = validate_packet_record(
+                packet,
+                expected_iat=expected_iat,
+                context="live packet",
+            )
+            win = _snap_window_start(ts, self.window_seconds)
             if self.current_window is None:
                 self.current_window = win
             elif win > self.current_window:
                 closed.extend(self._advance_windows_locked(win))
             elif win < self.current_window:
-                # Out-of-order late packet from an earlier window: snap to current open window.
-                win = self.current_window
-
-            iat = packet.get("iat")
-            if iat is None:
-                iat = 0.0 if self._previous_packet_ts is None else max(0.0, ts - self._previous_packet_ts)
+                raise ValueError(
+                    f"Packet for window {win} arrived after window {self.current_window}."
+                )
+            self._input_mode = "packet"
             self._previous_packet_ts = ts
-
-            pkt_record = {
-                "timestamp": ts,
-                "source_ip": str(packet["source_ip"]),
-                "destination_ip": str(packet["destination_ip"]),
-                "protocol": int(packet.get("protocol", 6) or 0),
-                "source_port": packet.get("source_port"),
-                "destination_port": packet.get("destination_port"),
-                "packet_length": int(packet.get("packet_length", 0) or 0),
-                "tcp_flags": packet.get("tcp_flags"),
-                "ttl": int(packet.get("ttl", 64) or 0),
-                "tcp_window_size": int(packet.get("tcp_window_size", 0) or 0),
-                "payload_size": int(packet.get("payload_size", 0) or 0),
-                "ip_fragmented": int(packet.get("ip_fragmented", 0) or 0),
-                "iat": float(iat),
-            }
             key = create_flow_key(pkt_record)
             if key not in self._flows:
                 self._flows[key] = {
@@ -240,6 +302,7 @@ class LiveWindowAggregator:
             flow["bytes"] += pkt_record["packet_length"]
             flow["end_time"] = max(float(flow["end_time"]), ts)
             flow["packet_features"].append({
+                "packet_length": pkt_record["packet_length"],
                 "ttl": pkt_record["ttl"],
                 "tcp_window_size": pkt_record["tcp_window_size"],
                 "payload_size": pkt_record["payload_size"],
@@ -255,62 +318,170 @@ class LiveWindowAggregator:
     def add_flow(self, flow: dict[str, Any]) -> list[tuple[float, list[dict[str, Any]]]]:
         """Add one pre-aggregated flow record and return any newly closed windows."""
         closed: list[tuple[float, list[dict[str, Any]]]] = []
-        raw_ts = flow.get("timestamp", flow.get("start_time"))
-        ts = float(raw_ts) if raw_ts is not None else time.time()
-        win = _snap_window_start(ts, self.window_seconds)
+        required_fields = {
+            "timestamp",
+            "source_ip",
+            "destination_ip",
+            "protocol",
+            "source_port",
+            "destination_port",
+            "packets",
+            "bytes",
+            "duration",
+            "tcp_flags",
+            "packet_features",
+        }
+        missing = sorted(required_fields - flow.keys())
+        if missing:
+            raise ValueError(f"Pre-aggregated flow is missing required fields: {missing}.")
+
+        def exact_integer(value: Any, name: str) -> int:
+            try:
+                number = float(value)
+            except (TypeError, ValueError) as error:
+                raise ValueError(f"Pre-aggregated flow {name} must be an integer.") from error
+            if not math.isfinite(number) or not number.is_integer():
+                raise ValueError(f"Pre-aggregated flow {name} must be an integer.")
+            return int(number)
+
+        try:
+            ts = float(flow["timestamp"])
+            duration = float(flow["duration"])
+        except (TypeError, ValueError) as error:
+            raise ValueError("Pre-aggregated flow contains invalid numeric fields.") from error
+        protocol = exact_integer(flow["protocol"], "protocol")
+        pkt_count = exact_integer(flow["packets"], "packet count")
+        byte_count = exact_integer(flow["bytes"], "byte count")
+        if not math.isfinite(ts) or ts < 0:
+            raise ValueError("Pre-aggregated flow timestamp must be finite and non-negative.")
+        if protocol < 0 or protocol > 255 or pkt_count < 1 or byte_count < 0:
+            raise ValueError("Pre-aggregated flow protocol, packet count, or bytes are invalid.")
+        if not math.isfinite(duration) or duration < 0 or duration > self.window_seconds:
+            raise ValueError("Pre-aggregated flow duration must fit within its window.")
+        for field in ("source_ip", "destination_ip"):
+            try:
+                address = ipaddress.ip_address(str(flow[field]))
+            except ValueError as error:
+                raise ValueError(f"Pre-aggregated flow {field} must be a valid IPv4 address.") from error
+            if address.version != 4:
+                raise ValueError(f"Pre-aggregated flow {field} must be a valid IPv4 address.")
+        for field in ("source_port", "destination_port"):
+            port = flow[field]
+            if port is not None and (not isinstance(port, int) or not 0 <= port <= 65535):
+                raise ValueError(f"Pre-aggregated flow {field} must be null or an integer from 0 to 65535.")
+
+        packet_features = flow["packet_features"]
+        if not isinstance(packet_features, list) or len(packet_features) != pkt_count:
+            raise ValueError(
+                "Pre-aggregated flow requires one packet_features record per packet."
+            )
+        feature_fields = {
+            "packet_length",
+            "ttl",
+            "tcp_window_size",
+            "payload_size",
+            "ip_fragmented",
+            "iat",
+        }
+        for feature_index, feature in enumerate(packet_features):
+            feature_missing = sorted(feature_fields - feature.keys())
+            if feature_missing:
+                raise ValueError(
+                    f"Pre-aggregated flow packet feature {feature_index} is missing "
+                    f"fields: {feature_missing}."
+                )
+            for name, maximum in (
+                ("packet_length", None),
+                ("ttl", 255),
+                ("tcp_window_size", 65535),
+                ("payload_size", 65535),
+                ("ip_fragmented", 1),
+            ):
+                value = feature[name]
+                if not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                    raise ValueError(f"Packet feature {name!r} must be finite numeric data.")
+                if value < 0 or (maximum is not None and value > maximum):
+                    raise ValueError(f"Packet feature {name!r} is outside its valid domain.")
+                if not float(value).is_integer():
+                    raise ValueError(f"Packet feature {name!r} must be an integer.")
+            iat = feature["iat"]
+            if not isinstance(iat, (int, float)) or not math.isfinite(float(iat)) or iat < 0:
+                raise ValueError("Packet feature 'iat' must be finite and non-negative.")
+            if protocol != 6 and feature["tcp_window_size"] != 0:
+                raise ValueError(
+                    "Non-TCP pre-aggregated packets must have zero TCP window size."
+                )
+            if protocol not in {6, 17} and feature["payload_size"] != 0:
+                raise ValueError(
+                    "Non-TCP/UDP pre-aggregated packets must have zero payload size."
+                )
+        if sum(int(feature["packet_length"]) for feature in packet_features) != byte_count:
+            raise ValueError("Pre-aggregated flow bytes must equal its packet lengths.")
+
+        raw_flags = flow["tcp_flags"]
+        if isinstance(raw_flags, (int, float)):
+            raw_flags = [raw_flags]
+        elif isinstance(raw_flags, str):
+            raw_flags = raw_flags.split(",") if raw_flags else []
+        if not isinstance(raw_flags, (list, tuple, set)):
+            raise ValueError("Pre-aggregated flow tcp_flags must be a sequence of masks.")
+        flag_set = set()
+        for raw_flag in raw_flags:
+            flag = exact_integer(raw_flag, "TCP flag mask")
+            if flag < 0 or flag > 255:
+                raise ValueError("Pre-aggregated flow TCP flags must be between 0 and 255.")
+            flag_set.add(flag)
+        if protocol != 6 and flag_set:
+            raise ValueError("Non-TCP pre-aggregated flows must have no TCP flag masks.")
+
+        start_ts = float(flow.get("start_time", ts))
+        end_ts = float(flow.get("end_time", start_ts + duration))
+        if (
+            not math.isfinite(start_ts)
+            or not math.isfinite(end_ts)
+            or start_ts < 0
+            or end_ts < start_ts
+            or not math.isclose(end_ts - start_ts, duration, rel_tol=1e-6, abs_tol=1e-6)
+        ):
+            raise ValueError("Pre-aggregated flow start/end timestamps must match duration.")
+        win = _snap_window_start(start_ts, self.window_seconds)
+        if not math.isclose(ts, start_ts, rel_tol=1e-6, abs_tol=1e-6):
+            raise ValueError("Pre-aggregated flow timestamp must match start_time.")
+        if _snap_window_start(end_ts, self.window_seconds) != win:
+            raise ValueError("Pre-aggregated flow start/end timestamps must share one window.")
 
         with self._lock:
+            if self._input_mode == "packet":
+                raise ValueError("A live stream cannot mix packet and pre-aggregated flow inputs.")
             if self.current_window is None:
                 self.current_window = win
             elif win > self.current_window:
                 closed.extend(self._advance_windows_locked(win))
             elif win < self.current_window:
-                win = self.current_window
-
-            raw_flags = flow.get("tcp_flags", [])
-            if isinstance(raw_flags, (int, float)):
-                flag_set = {int(raw_flags)}
-            elif isinstance(raw_flags, str):
-                flag_set = {int(v) for v in raw_flags.split(",") if v.strip().isdigit()}
-            else:
-                flag_set = {int(v) for v in (raw_flags or [])}
-
-            pkt_count = int(flow.get("packets", 1) or 0)
-            byte_count = int(flow.get("bytes", 0) or 0)
-            duration = float(flow.get("duration", 0.0) or 0.0)
-            start_ts = float(flow.get("start_time", ts))
-            end_ts = float(flow.get("end_time", start_ts + duration))
-            pkt_feats = flow.get("packet_features")
-            if not pkt_feats:
-                pkt_feats = [{
-                    "ttl": int(flow.get("ttl", 64) or 0),
-                    "tcp_window_size": int(flow.get("tcp_window_size", 0) or 0),
-                    "payload_size": int(flow.get("payload_size", byte_count) or 0),
-                    "ip_fragmented": int(flow.get("ip_fragmented", 0) or 0),
-                    "iat": float(flow.get("iat", 0.0) or 0.0),
-                }]
-
-            key = (
-                str(flow["source_ip"]),
-                str(flow["destination_ip"]),
-                flow.get("source_port"),
-                flow.get("destination_port"),
-                int(flow.get("protocol", 6) or 0),
-                len(self._flows),
-            )
+                raise ValueError(
+                    f"Pre-aggregated flow for window {win} arrived after "
+                    f"window {self.current_window}."
+                )
+            key = create_flow_key(flow)
+            if key in self._flows:
+                raise ValueError(
+                    "Duplicate pre-aggregated bidirectional flow in one window; "
+                    "combine its packet records before ingestion."
+                )
+            self._input_mode = "flow"
             self._flows[key] = {
                 "source_ip": str(flow["source_ip"]),
                 "destination_ip": str(flow["destination_ip"]),
-                "source_port": flow.get("source_port"),
-                "destination_port": flow.get("destination_port"),
-                "protocol": int(flow.get("protocol", 6) or 0),
+                "source_port": flow["source_port"],
+                "destination_port": flow["destination_port"],
+                "protocol": protocol,
                 "start_time": start_ts,
                 "end_time": end_ts,
-                "duration": max(0.0, duration),
+                "duration": duration,
                 "packets": pkt_count,
                 "bytes": byte_count,
                 "tcp_flags": flag_set,
-                "packet_features": list(pkt_feats),
+                "packet_features": [dict(feature) for feature in packet_features],
             }
             self.total_flows += 1
             self.total_packets += pkt_count
@@ -324,13 +495,6 @@ class LiveWindowAggregator:
             return closed
 
         closed.append(self._finalize_current())
-        gap_steps = int(round((target_window - self.current_window) / self.window_seconds))
-        # Bridge short idle gaps (up to 120 windows = 10 minutes) with zero-traffic states;
-        # larger timeline jumps (e.g. switching capture sources) start a fresh contiguous block.
-        if 1 < gap_steps <= 120:
-            for step in range(1, gap_steps):
-                idle_ts = self.current_window + step * self.window_seconds
-                closed.append((idle_ts, []))
         self.current_window = target_window
         return closed
 
@@ -428,15 +592,22 @@ class LiveStreamManager:
         persist_db: bool = True,
     ) -> dict[str, Any]:
         ts_key = float(window_start)
+        state_values = feature_vector_from_mapping(
+            state_dict,
+            context=f"live network state at {ts_key}",
+        )
         entry = {
             "timestamp": ts_key,
             "iso_time": datetime.fromtimestamp(ts_key, tz=timezone.utc).isoformat(),
-            "state": {f: float(state_dict.get(f, 0.0)) for f in FEATURES},
+            "state": {
+                feature: float(state_values[index])
+                for index, feature in enumerate(FEATURES)
+            },
             "graph_snapshot": graph_data,
             "attack_label": attack_label,
             "is_attack": is_attack,
-            "flow_count": int(state_dict.get("flow_count", 0)),
-            "packet_count": int(state_dict.get("packet_count", 0)),
+            "flow_count": int(state_values[0]),
+            "packet_count": int(state_values[1]),
         }
 
         with self._lock:
@@ -597,18 +768,27 @@ class LiveStreamManager:
         persist_db: bool = True,
     ) -> dict[str, Any]:
         """Ingest a batch of packet or flow dicts into live 5-second windows."""
+        packet_batch = packets or []
+        flow_batch = flows or []
+        if packet_batch and flow_batch:
+            raise ValueError("Submit packets and pre-aggregated flows in separate batches.")
         closed: list[tuple[float, list[dict[str, Any]]]] = []
-        for pkt in packets or []:
-            closed.extend(self.aggregator.add_packet(pkt))
-        for flow in flows or []:
-            closed.extend(self.aggregator.add_flow(flow))
-        if flush:
-            closed.extend(self.aggregator.flush_until(None))
+        with self.aggregator._lock:
+            if packet_batch:
+                self.aggregator.validate_packet_batch(packet_batch)
+            elif flow_batch:
+                self.aggregator.validate_flow_batch(flow_batch)
+            for pkt in packet_batch:
+                closed.extend(self.aggregator.add_packet(pkt))
+            for flow in flow_batch:
+                closed.extend(self.aggregator.add_flow(flow))
+            if flush:
+                closed.extend(self.aggregator.flush_until(None))
 
         emitted = self._emit_closed_windows(closed, persist_db=persist_db)
         return {
-            "packets_accepted": len(packets or []),
-            "flows_accepted": len(flows or []),
+            "packets_accepted": len(packet_batch),
+            "flows_accepted": len(flow_batch),
             "windows_emitted": len(emitted),
             "windows": emitted,
             "status": self.status(),
@@ -641,6 +821,10 @@ class LiveStreamManager:
         exists in the live buffer without enough contiguous 5-second predecessors.
         """
         target = float(timestamp)
+        if not math.isfinite(target):
+            raise ValueError("Live sequence timestamp must be finite.")
+        if sequence_length < 1:
+            raise ValueError("sequence_length must be at least 1.")
         with self._lock:
             if target not in self._by_timestamp:
                 return None
@@ -666,10 +850,18 @@ class LiveStreamManager:
                 )
 
             rows = [
-                [self._by_timestamp[ts]["state"].get(feat, 0.0) for feat in FEATURES]
+                feature_vector_from_mapping(
+                    self._by_timestamp[ts]["state"],
+                    context=f"live state at {ts}",
+                )
                 for ts in selected
             ]
-            return np.asarray(rows, dtype=np.float32)
+            return validate_state_sequence(
+                np.asarray(rows, dtype=np.float32),
+                context="live state history",
+                expected_length=sequence_length,
+                timestamps=np.asarray(selected, dtype=np.float64),
+            ).astype(np.float32)
 
     def get_graph_snapshot(
         self,
@@ -741,9 +933,31 @@ class LiveStreamManager:
         try:
             if not states_file.exists():
                 raise FileNotFoundError(f"Replay state dataset not found: {states_file}")
-            df = pd.read_csv(states_file).sort_values("timestamp").reset_index(drop=True)
+            df = pd.read_csv(states_file).reset_index(drop=True)
             if len(df) == 0:
                 raise ValueError("Replay dataset is empty.")
+            missing_columns = [
+                feature for feature in FEATURES if feature not in df.columns
+            ]
+            missing_required = (
+                (["timestamp"] if "timestamp" not in df.columns else [])
+                + missing_columns
+            )
+            if missing_required:
+                raise ValueError(
+                    f"Replay dataset is missing required columns: "
+                    f"{missing_required}."
+                )
+            timestamps = validate_timestamps(
+                pd.to_numeric(df["timestamp"], errors="raise").to_numpy(dtype=np.float64),
+                context="replay state timestamps",
+            )
+            df[FEATURES] = df[FEATURES].apply(pd.to_numeric, errors="raise")
+            validate_state_values(
+                df[FEATURES].to_numpy(),
+                context="replay network states",
+            )
+            df["timestamp"] = timestamps
 
             # Optionally load graph dataset for authentic replay graph snapshots
             graph_lookup_fn = None
@@ -765,7 +979,7 @@ class LiveStreamManager:
                         return
                     row = df.iloc[row_idx]
                     ts_val = float(row["timestamp"])
-                    state_dict = {f: float(row[f]) for f in FEATURES if f in df.columns}
+                    state_dict = {f: float(row[f]) for f in FEATURES}
                     graph_data = graph_lookup_fn(ts_val) if graph_lookup_fn else None
                     # Seed quietly without running heavy SOC analysis on every warm-up step
                     was_auto = self.auto_analyze
@@ -788,7 +1002,7 @@ class LiveStreamManager:
                     break
                 row = df.iloc[row_idx]
                 ts_val = float(row["timestamp"])
-                state_dict = {f: float(row[f]) for f in FEATURES if f in df.columns}
+                state_dict = {f: float(row[f]) for f in FEATURES}
                 graph_data = graph_lookup_fn(ts_val) if graph_lookup_fn else None
                 self._record_window(
                     window_start=ts_val,
@@ -845,7 +1059,10 @@ class LiveStreamManager:
                     raise RuntimeError(f"Scapy AsyncSniffer unavailable: {exc}") from exc
 
                 def _on_packet(pkt: Any) -> None:
-                    record, prev_ts = _scapy_packet_to_record(pkt, self.aggregator._previous_packet_ts)
+                    record, _ = _scapy_packet_to_record(
+                        pkt,
+                        self.aggregator._previous_packet_ts,
+                    )
                     if record is None:
                         return
                     closed = self.aggregator.add_packet(record)

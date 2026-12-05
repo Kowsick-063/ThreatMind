@@ -2,6 +2,7 @@ from pathlib import Path
 
 import joblib
 import numpy as np
+from torch.cuda import temperature
 
 
 MODEL_FILE = Path(
@@ -36,9 +37,38 @@ class AttackCategoryEstimator:
         return np.linalg.norm(differences, axis=2)
 
     def predict_proba(self, features):
+        temperature = float(self.temperature)
+
+        if not np.isfinite(temperature) or temperature <= 0:
+            raise ValueError(
+                "Category estimator temperature must be finite and positive."
+            )
+
         distances = self._distances(features)
-        scores = np.exp(-distances / self.temperature)
-        return scores / scores.sum(axis=1, keepdims=True)
+
+        if not np.isfinite(distances).all():
+            raise ValueError(
+                "Category estimator produced non-finite distances."
+            )
+
+        shifted_distances = (
+            distances - distances.min(axis=1, keepdims=True)
+        )
+
+        with np.errstate(over="ignore", under="ignore"):
+            scores = np.exp(-shifted_distances / temperature)
+
+        probabilities = scores / scores.sum(
+            axis=1,
+            keepdims=True,
+        )
+
+        if not np.isfinite(probabilities).all():
+            raise ValueError(
+                "Category estimator produced non-finite probabilities."
+            )
+
+        return probabilities
 
     def predict(self, features):
         probabilities = self.predict_proba(features)

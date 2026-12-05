@@ -1,8 +1,12 @@
 ﻿from __future__ import annotations
 
 import math
-from pathlib import Path
 from typing import Any
+from models.world_model.probability_utils import (
+    safe_logit,
+    validate_probabilities,
+    validate_probability_distribution,
+)
 
 import joblib
 import numpy as np
@@ -23,6 +27,12 @@ from models.world_model.create_sequences import (
     FEATURES,
     INPUT_FILE,
     SEQUENCE_LENGTH,
+)
+from models.world_model.feature_schema import (
+    feature_vector_from_mapping,
+    project_forecast_state,
+    validate_state_sequence,
+    validate_state_values,
 )
 from models.world_model.rollout import load_model
 
@@ -105,35 +115,51 @@ def _load_annotation_models() -> tuple[AttackProbabilityModel, AttackCategoryEst
 
 def _coerce_state_dict(state: dict[str, Any] | np.ndarray | list[Any]) -> dict[str, float]:
     if isinstance(state, dict):
-        return {key: float(value) for key, value in state.items() if key in FEATURES}
+        values = feature_vector_from_mapping(state, context="counterfactual state")
+        return {feature: float(values[index]) for index, feature in enumerate(FEATURES)}
     if isinstance(state, np.ndarray):
-        return {feature: float(value) for feature, value in zip(FEATURES, state.tolist())}
+        values = validate_state_values(state, context="counterfactual state")
+        if values.shape != (len(FEATURES),):
+            raise ValueError(
+                f"Counterfactual state array must have shape ({len(FEATURES)},); "
+                f"got {values.shape}."
+            )
+        return {feature: float(values[index]) for index, feature in enumerate(FEATURES)}
     if isinstance(state, list) and state and isinstance(state[0], dict):
-        return {key: float(value) for key, value in state[-1].items() if key in FEATURES}
+        return _coerce_state_dict(state[-1])
     raise TypeError(f"Unsupported state format: {type(state)!r}")
 
 
 def _coerce_sequence(sequence: np.ndarray | list[Any] | Any) -> np.ndarray:
     if isinstance(sequence, np.ndarray):
-        return sequence.astype(np.float32)
-    if isinstance(sequence, list):
+        array = sequence.astype(np.float32)
+    elif isinstance(sequence, list):
         if not sequence:
             raise ValueError("Sequence cannot be empty.")
         if isinstance(sequence[0], dict):
             arr = [
-                [float(item.get(feature, 0.0)) for feature in FEATURES]
-                for item in sequence
+                feature_vector_from_mapping(
+                    item,
+                    context=f"counterfactual history row {index}",
+                )
+                for index, item in enumerate(sequence)
             ]
-            return np.asarray(arr, dtype=np.float32)
-        return np.asarray(sequence, dtype=np.float32)
-    raise TypeError(f"Unsupported sequence type: {type(sequence)!r}")
+            array = np.asarray(arr, dtype=np.float32)
+        else:
+            array = np.asarray(sequence, dtype=np.float32)
+    else:
+        raise TypeError(f"Unsupported sequence type: {type(sequence)!r}")
+    return validate_state_sequence(
+        array,
+        context="counterfactual history",
+    ).astype(np.float32)
 
 
 def _state_to_array(state: dict[str, Any]) -> np.ndarray:
-    return np.asarray(
-        [float(state.get(feature, 0.0)) for feature in FEATURES],
-        dtype=np.float32,
-    )
+    return feature_vector_from_mapping(
+        state,
+        context="counterfactual state",
+    ).astype(np.float32)
 
 
 def _get_sequence_from_db(
@@ -141,52 +167,51 @@ def _get_sequence_from_db(
     sequence_length: int,
 ) -> np.ndarray | None:
     """Query PostgreSQL network_states for a contiguous sequence ending at requested_timestamp."""
+    from datetime import datetime, timezone
+
+    from backend.database import SessionLocal
+    from backend.models import NetworkState
+
+    target_dt = datetime.fromtimestamp(requested_timestamp, tz=timezone.utc).replace(tzinfo=None)
+    db = SessionLocal()
     try:
-        from datetime import datetime, timezone
-
-        from backend.database import SessionLocal
-        from backend.models import NetworkState
-
-        target_dt = datetime.fromtimestamp(requested_timestamp, tz=timezone.utc).replace(tzinfo=None)
-        db = SessionLocal()
-        try:
-            rows = (
-                db.query(NetworkState)
-                .filter(NetworkState.timestamp <= target_dt)
-                .order_by(NetworkState.timestamp.desc(), NetworkState.id.desc())
-                .limit(sequence_length)
-                .all()
-            )
-        finally:
-            db.close()
-
-        if len(rows) < sequence_length:
-            return None
-
-        ordered = list(reversed(rows))
-        last_ts = ordered[-1].timestamp.replace(tzinfo=timezone.utc).timestamp()
-        if abs(last_ts - requested_timestamp) > 1.0:
-            return None
-
-        ts_arr = np.asarray(
-            [row.timestamp.replace(tzinfo=timezone.utc).timestamp() for row in ordered],
-            dtype=np.float64,
+        rows = (
+            db.query(NetworkState)
+            .filter(NetworkState.timestamp <= target_dt)
+            .order_by(NetworkState.timestamp.desc(), NetworkState.id.desc())
+            .limit(sequence_length)
+            .all()
         )
-        if not np.all(np.diff(ts_arr) == 5.0):
-            return None
+    finally:
+        db.close()
 
-        values = np.asarray(
-            [
-                [float((row.state_features or {}).get(feature, 0.0)) for feature in FEATURES]
-                for row in ordered
-            ],
-            dtype=np.float32,
-        )
-        if not np.all(np.isfinite(values)):
-            return None
-        return values
-    except Exception:
+    if len(rows) < sequence_length:
         return None
+    ordered = list(reversed(rows))
+    last_ts = ordered[-1].timestamp.replace(tzinfo=timezone.utc).timestamp()
+    if abs(last_ts - requested_timestamp) > 1.0:
+        return None
+
+    ts_arr = np.asarray(
+        [row.timestamp.replace(tzinfo=timezone.utc).timestamp() for row in ordered],
+        dtype=np.float64,
+    )
+    values = np.asarray(
+        [
+            feature_vector_from_mapping(
+                row.state_features or {},
+                context=f"database network state at {row.timestamp}",
+            )
+            for row in ordered
+        ],
+        dtype=np.float32,
+    )
+    return validate_state_sequence(
+        values,
+        context="database network state history",
+        expected_length=sequence_length,
+        timestamps=ts_arr,
+    ).astype(np.float32)
 
 
 def get_historical_sequence(
@@ -286,9 +311,12 @@ def get_historical_sequence(
         pd.to_numeric,
         errors="raise",
     ).to_numpy(dtype=np.float32)
-    if not np.all(np.isfinite(values)):
-        raise ValueError("Historical state features contain non-finite values.")
-    return values
+    return validate_state_sequence(
+        values,
+        context="historical state history",
+        expected_length=sequence_length,
+        timestamps=selected_timestamps,
+    ).astype(np.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -302,8 +330,10 @@ def _predict_next(model, sequence: np.ndarray, scaler) -> np.ndarray:
     directly to AttackProbabilityModel and AttackCategoryEstimator, which
     were both trained on scaled features.
     """
-    if sequence.ndim != 2:
-        raise ValueError(f"Expected 2D sequence, got {sequence.shape}")
+    sequence = validate_state_sequence(
+        sequence,
+        context="world-model input history",
+    ).astype(np.float32)
     transformed = (
         scaler.transform(sequence.reshape(-1, sequence.shape[-1]))
         .reshape(sequence.shape)
@@ -314,7 +344,10 @@ def _predict_next(model, sequence: np.ndarray, scaler) -> np.ndarray:
     )
     with torch.no_grad():
         prediction = model(tensor)
-    return np.asarray(prediction.numpy()[0], dtype=np.float32)
+    output = np.asarray(prediction.numpy()[0], dtype=np.float32)
+    if output.shape != (len(FEATURES),) or not np.isfinite(output).all():
+        raise ValueError("World model produced an invalid scaled state.")
+    return output
 
 
 # ---------------------------------------------------------------------------
@@ -344,37 +377,103 @@ def _annotate_point(
     horizon:
         1-indexed rollout step (1..12).  Selects the correct Platt calibrator.
     """
-    row = scaled_state.reshape(1, -1)
+    scaled_values = validate_state_values(
+        scaled_state,
+        context="counterfactual classifier input",
+        enforce_domains=False,
+    )
+    if scaled_values.shape != (len(FEATURES),):
+        raise ValueError(
+            f"Counterfactual classifier input must have shape ({len(FEATURES)},); "
+            f"got {scaled_values.shape}."
+        )
+    row = scaled_values.reshape(1, -1)
 
-    # 1. Raw binary attack probability from the trained logistic classifier.
-    raw_prob = float(probability_model.predict_probability(row)[0])
-    raw_prob = min(max(raw_prob, 0.0), 1.0)
+        # 1. Validate raw binary attack probability.
+    raw_output = validate_probabilities(
+        probability_model.predict_probability(row),
+        context="Raw attack probability",
+    )
+
+    if raw_output.shape != (1,):
+        raise ValueError(
+            "Raw attack probability must have shape (1,)."
+        )
+
+    raw_prob = float(raw_output[0])
 
     # 2. Horizon-specific Platt calibration.
-    #    The calibrator expects logit(raw_prob) as its single input feature.
-    logit_val = math.log(max(raw_prob, 1e-7) / max(1.0 - raw_prob, 1e-7))
-    calibrated_prob = float(
-        calibrators[horizon].predict_proba(np.array([[logit_val]]))[0, 1]
+    if horizon not in calibrators:
+        raise ValueError(
+            f"Missing calibrator for horizon {horizon}."
+        )
+
+    logit_val = float(safe_logit(raw_prob))
+
+    calibrated_output = (
+        validate_probability_distribution(
+            calibrators[horizon].predict_proba(
+                np.array([[logit_val]])
+            ),
+            expected_shape=(1, 2),
+            context="Calibrated attack probability",
+        )
     )
-    calibrated_prob = min(max(calibrated_prob, 0.0), 1.0)
 
-    # 3. Attack category from the trained nearest-centroid estimator.
-    #    Supported classes: BENIGN, Bot, PortScan.
-    category = str(category_estimator.predict(row)[0])
+    calibrated_prob = float(
+        calibrated_output[0, 1]
+    )
 
-    # 4. Category confidence = max class probability.
-    #    nanmax guards against NaN if softmax denominator underflows.
-    class_proba = category_estimator.predict_proba(row)[0]
-    confidence = float(np.nanmax(class_proba))
-    confidence = min(max(confidence, 0.0), 1.0)
+    # 3. Validate attack category.
+    category_output = np.asarray(
+        category_estimator.predict(row)
+    )
 
-    # 5. Risk score using calibrated probability and category confidence.
-    state = point.get("state") if isinstance(point.get("state"), dict) else {}
+    if category_output.shape != (1,):
+        raise ValueError(
+            "Attack category must have shape (1,)."
+        )
+
+    category = str(category_output[0])
+
+    if category not in {"BENIGN", "Bot", "PortScan"}:
+        raise ValueError(
+            f"Unsupported attack category: {category!r}."
+        )
+
+    # 4. Validate category probability distribution.
+    class_proba = validate_probability_distribution(
+        category_estimator.predict_proba(row),
+        expected_shape=(1, 3),
+        context="Attack category probabilities",
+    )
+
+    confidence = float(np.max(class_proba[0]))
+
+    # 5. Risk score using calibrated probability
+    # and category confidence.
+    state = (
+        point.get("state")
+        if isinstance(point.get("state"), dict)
+        else {}
+    )
+
     risk = score_risk(
         state=state,
         attack_probability=calibrated_prob,
         category_confidence=confidence,
     )
+
+    point["attack_probability"] = round(
+        calibrated_prob, 6
+    )
+    point["attack_category"] = category
+    point["category_confidence"] = round(
+        confidence, 6
+    )
+    point["risk"] = risk
+
+    return point
 
     point["attack_probability"] = round(calibrated_prob, 6)
     point["attack_category"] = category
@@ -394,6 +493,8 @@ def generate_baseline_trajectory(
     scaler=None,
 ):
     """Generate a deterministic baseline trajectory using the existing world model."""
+    if horizon < 1 or horizon > 12:
+        raise ValueError("horizon must be between 1 and 12.")
     if forecasting_model is None:
         forecasting_model = load_model()
     if scaler is None:
@@ -412,15 +513,19 @@ def generate_baseline_trajectory(
     current_sequence = sequence.copy()
 
     for step in range(1, horizon + 1):
-        # _predict_next returns 26-dim array in StandardScaler-normalized space.
         next_state_scaled = _predict_next(forecasting_model, current_sequence, scaler)
+        next_state_raw = scaler.inverse_transform(next_state_scaled.reshape(1, -1))[0]
+        next_state_raw, domain_adjustments = project_forecast_state(next_state_raw)
+        next_state_raw = next_state_raw.astype(np.float32)
+        feedback_scaled = scaler.transform(next_state_raw.reshape(1, -1))[0].astype(np.float32)
         state = {
-            feature: float(next_state_scaled[index])
+            feature: float(next_state_raw[index])
             for index, feature in enumerate(FEATURES)
         }
         point = {
             "horizon": step,
             "state": state,
+            "domain_adjustments": list(domain_adjustments),
             "attack_probability": None,
             "attack_category": None,
             "category_confidence": None,
@@ -428,16 +533,15 @@ def generate_baseline_trajectory(
         trajectory.append(
             _annotate_point(
                 point,
-                scaled_state=next_state_scaled,
+                scaled_state=feedback_scaled,
                 horizon=step,
                 probability_model=probability_model,
                 calibrators=calibrators,
                 category_estimator=category_estimator,
             )
         )
-        # Slide the window forward with the scaled LSTM output.
         current_sequence = np.vstack(
-            [current_sequence[1:], next_state_scaled.reshape(1, -1)]
+            [current_sequence[1:], next_state_raw.reshape(1, -1)]
         )
 
     return trajectory
@@ -457,6 +561,8 @@ def simulate_counterfactual(
     Both baseline and counterfactual legs are annotated with the same trained ML
     pipeline so comparator.py receives equivalent ML-generated predictions.
     """
+    if horizon < 1 or horizon > 12:
+        raise ValueError("horizon must be between 1 and 12.")
     if not isinstance(intervention, InterventionSpec):
         if isinstance(intervention, dict):
             intervention = build_intervention(
@@ -465,23 +571,26 @@ def simulate_counterfactual(
         else:
             intervention = build_intervention(intervention)
 
-    state_dict = _coerce_state_dict(initial_state)
-    modified = apply_intervention(state_dict, intervention)
-
     if current_timestamp is None:
-        # Backward-compatible mode for callers that have no temporal identity.
-        sequence = np.asarray(
-            [
-                [float(state_dict.get(feature, 0.0)) for feature in FEATURES]
-                for _ in range(SEQUENCE_LENGTH)
-            ],
-            dtype=np.float32,
-        )
+        sequence = _coerce_sequence(initial_state)
+        state_dict = {
+            feature: float(sequence[-1, index])
+            for index, feature in enumerate(FEATURES)
+        }
     else:
         sequence = get_historical_sequence(current_timestamp)
+        state_dict = (
+            {
+                feature: float(sequence[-1, index])
+                for index, feature in enumerate(FEATURES)
+            }
+            if initial_state is None
+            else _coerce_state_dict(initial_state)
+        )
 
-    # Preserve the existing intervention semantics: both rollout legs start
-    # from the same history, with the intervention applied to its newest row.
+    modified = apply_intervention(state_dict, intervention)
+    feature_vector_from_mapping(modified, context="transformed counterfactual state")
+
     sequence[-1] = _state_to_array(modified)
 
     if forecasting_model is None:
@@ -514,18 +623,24 @@ def simulate_counterfactual(
             },
             intervention,
         )
+        model_sequence = current_sequence.copy()
+        model_sequence[-1] = _state_to_array(transformed_last)
+        next_state_scaled = _predict_next(forecasting_model, model_sequence, scaler)
+        next_state_raw = scaler.inverse_transform(next_state_scaled.reshape(1, -1))[0]
+        next_state_raw, domain_adjustments = project_forecast_state(next_state_raw)
+        next_state_raw = next_state_raw.astype(np.float32)
+        feedback_scaled = scaler.transform(next_state_raw.reshape(1, -1))[0].astype(np.float32)
         current_sequence = np.vstack(
-            [current_sequence[1:], _state_to_array(transformed_last)]
+            [current_sequence[1:], next_state_raw.reshape(1, -1)]
         )
-
-        next_state_scaled = _predict_next(forecasting_model, current_sequence, scaler)
 
         point = {
             "horizon": step,
             "state": {
-                feature: float(next_state_scaled[index])
+                feature: float(next_state_raw[index])
                 for index, feature in enumerate(FEATURES)
             },
+            "domain_adjustments": list(domain_adjustments),
             "attack_probability": None,
             "attack_category": None,
             "category_confidence": None,
@@ -533,7 +648,7 @@ def simulate_counterfactual(
         counterfactual.append(
             _annotate_point(
                 point,
-                scaled_state=next_state_scaled,
+                scaled_state=feedback_scaled,
                 horizon=step,
                 probability_model=probability_model,
                 calibrators=calibrators,

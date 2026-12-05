@@ -1,11 +1,14 @@
-from pathlib import Path
-
 import joblib
 import numpy as np
 import torch
 
 from backend.artifacts import get_artifact_path, require_artifact
-from graph_experiment.dataset import EDGE_FEATURE_NAMES, GRAPH_FEATURE_NAMES, NODE_FEATURE_NAMES
+from graph_experiment.dataset import (
+    EDGE_FEATURE_NAMES,
+    GRAPH_FEATURE_NAMES,
+    NODE_FEATURE_NAMES,
+    validate_graph_sequence,
+)
 from graph_experiment.delta_temporal_gnn import DeltaTemporalGNNWorldModel
 
 
@@ -21,6 +24,17 @@ DELTA_SCALER_FILE = get_artifact_path(
 def load_model():
     require_artifact("delta_temporal_gnn_checkpoint")
     checkpoint = torch.load(CHECKPOINT_FILE, map_location="cpu", weights_only=True)
+    expected_dimensions = {
+        "node_dim": len(NODE_FEATURE_NAMES),
+        "edge_dim": len(EDGE_FEATURE_NAMES),
+        "graph_dim": len(GRAPH_FEATURE_NAMES),
+    }
+    for name, expected in expected_dimensions.items():
+        if checkpoint.get(name) != expected:
+            raise ValueError(
+                f"Delta temporal GNN checkpoint {name} must be {expected}; "
+                f"found {checkpoint.get(name)!r}."
+            )
     model = DeltaTemporalGNNWorldModel(
         node_dim=checkpoint["node_dim"],
         edge_dim=checkpoint["edge_dim"],
@@ -43,6 +57,19 @@ def predict_next_delta(sequence, model=None, state_scalers=None, delta_scaler=No
     if delta_scaler is None:
         require_artifact("delta_temporal_gnn_scaler")
         delta_scaler = joblib.load(DELTA_SCALER_FILE)
+    sequence = validate_graph_sequence(sequence)
+    for name, expected in (
+        ("node", len(NODE_FEATURE_NAMES)),
+        ("edge", len(EDGE_FEATURE_NAMES)),
+    ):
+        if getattr(state_scalers.get(name), "n_features_in_", None) != expected:
+            raise ValueError(
+                f"Delta temporal GNN {name} scaler must accept {expected} features."
+            )
+    if getattr(delta_scaler, "n_features_in_", None) != len(GRAPH_FEATURE_NAMES):
+        raise ValueError(
+            f"Delta temporal GNN graph scaler must accept {len(GRAPH_FEATURE_NAMES)} features."
+        )
     prepared = [
         {
             **snapshot,
@@ -68,10 +95,16 @@ def predict_next_delta(sequence, model=None, state_scalers=None, delta_scaler=No
             ]
         ).unsqueeze(0)
         scaled_delta = model.forward_embeddings(embeddings).numpy()[0]
-    return delta_scaler.inverse_transform(scaled_delta.reshape(1, -1))[0]
+    delta = delta_scaler.inverse_transform(scaled_delta.reshape(1, -1))[0]
+    if delta.shape != (len(GRAPH_FEATURE_NAMES),) or not np.isfinite(delta).all():
+        raise ValueError("Delta temporal GNN produced invalid graph deltas.")
+    return delta
 
 
 def predict_next_graph(sequence, model=None, state_scalers=None, delta_scaler=None):
     delta = predict_next_delta(sequence, model, state_scalers, delta_scaler)
-    current = sequence[-1]["graph_features"]
-    return current + delta
+    current = np.asarray(sequence[-1]["graph_features"], dtype=np.float64)
+    prediction = current + delta
+    if not np.isfinite(prediction).all() or np.any(prediction < 0):
+        raise ValueError("Delta temporal GNN produced invalid graph features.")
+    return prediction

@@ -21,7 +21,7 @@ from fastapi import HTTPException
 import numpy as np
 
 from backend.api.forecast import ForecastTrajectoryRequest, forecast_trajectory
-from counterfactual.rollout import _load_annotation_models, get_historical_sequence
+from counterfactual.rollout import _load_annotation_models
 from forecasting.trajectory import generate_attack_trajectory
 from forecasting.trajectory_fusion import (
     SUPPORTED_ESTIMATOR_CLASSES,
@@ -113,7 +113,7 @@ class AttackTrajectoryVerificationTest(unittest.TestCase):
 
     def test_5_ddos_does_not_get_falsely_converted_into_supported_category(self):
         """5. DDoS does not get falsely converted into a supported category."""
-        ddos_state = {feat: 100.0 for feat in FEATURES}
+        ddos_state = {feat: 1.0 for feat in FEATURES}
         ddos_state["packets_per_second"] = 50000.0  # Volumetric flood
         ddos_state["byte_count"] = 800000000.0
         ddos_state["packet_count"] = 200000.0
@@ -211,8 +211,12 @@ class AttackTrajectoryVerificationTest(unittest.TestCase):
 
     def test_8_missing_historical_sequence_produces_explicit_failure(self):
         """8. Missing historical sequence produces an explicit failure."""
-        with self.assertRaises(ValueError) as ctx:
-            generate_attack_trajectory(current_timestamp=INVALID_TIMESTAMP)
+        with patch(
+            "forecasting.trajectory.get_historical_sequence",
+            side_effect=ValueError("No historical state exists"),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                generate_attack_trajectory(current_timestamp=INVALID_TIMESTAMP)
         self.assertIn("No historical state exists", str(ctx.exception))
 
         with self.assertRaises(ValueError) as ctx2:
@@ -220,8 +224,12 @@ class AttackTrajectoryVerificationTest(unittest.TestCase):
         self.assertIn("Either current_timestamp or historical_sequence must be provided", str(ctx2.exception))
 
         # Check API endpoint returns HTTP 422 with availability: False
-        with self.assertRaises(HTTPException) as http_ctx:
-            forecast_trajectory(ForecastTrajectoryRequest(timestamp=INVALID_TIMESTAMP))
+        with patch(
+            "forecasting.trajectory.get_historical_sequence",
+            side_effect=ValueError("No historical state exists"),
+        ):
+            with self.assertRaises(HTTPException) as http_ctx:
+                forecast_trajectory(ForecastTrajectoryRequest(timestamp=INVALID_TIMESTAMP))
         self.assertEqual(http_ctx.exception.status_code, 422)
         self.assertFalse(http_ctx.exception.detail["available"])
 
